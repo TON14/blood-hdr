@@ -1,0 +1,152 @@
+namespace hdr
+
+test "rgbe round-trip covers zero, tiny, mid, bright HDR, NaN, Inf, and hue clamp" {
+    let cases: [[f32; 3]; 5] = [
+        [0.0, 0.0, 0.0],
+        [0.001, 0.002, 0.004],
+        [0.5, 1.0, 0.25],
+        [12.5, 4.0, 0.75],
+        [120.0, 110.4, 90.0],
+    ]
+    for c in cases {
+        let e = rgb_to_rgbe(c[0], c[1], c[2])
+        let out = rgbe_to_rgb(e[0], e[1], e[2], e[3])
+        let maxc = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+        let tol = std.f32.max(maxc * 0.01, 1.0e-5)
+        for k in 0..3 {
+            assert (out[k] - c[k]).abs() <= tol
+        }
+    }
+    // Negative & NaN clamp to 0; +Inf preserves chromaticity instead of turning cyan/white
+    let z = rgb_to_rgbe(-5.0, std.f32.NAN, 0.0)
+    assert z[0] == 0 && z[1] == 0 && z[2] == 0 && z[3] == 0
+    let red_inf = rgb_to_rgbe(std.f32.INFINITY, 0.0, 0.0)
+    assert red_inf[0] == 255 && red_inf[1] == 0 && red_inf[2] == 0 && red_inf[3] == 255
+}
+
+test "encode and decode RLE, flat, sentinel collision, EXPOSURE, and orientations" {
+    let img = Image.new(16, 8)?
+    for y in 0..8 {
+        for x in 0..16 {
+            let i = (y * 16 + x) * 3
+            img.pixels[i] = x.to_f32() * 0.5
+            img.pixels[i + 1] = y.to_f32() * 0.25
+            img.pixels[i + 2] = if x == 4 && y == 2 { 50.0 } else { 1.0 }
+        }
+    }
+    let rle_bytes = encode(img, true)?
+    let flat_bytes = encode(img, false)?
+    let d_rle = decode(rle_bytes.view_of(), Limits.default())?
+    let d_flat = decode(flat_bytes.view_of(), Limits.default())?
+    assert d_rle.w == 16 && d_rle.h == 8
+    for i in 0..d_rle.pixels.len() {
+        assert (d_rle.pixels[i] - d_flat.pixels[i]).abs() < 1.0e-6
+        let tol = std.f32.max(img.pixels[i] * 0.015, 1.0e-4)
+        assert (d_rle.pixels[i] - img.pixels[i]).abs() <= tol
+    }
+
+    // Valid EXPOSURE=2.0 scales decoded pixels by 0.5; +Y -X flips both axes
+    let pos_hdr = std.bytes.Bytes.new()
+    pos_hdr.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nEXPOSURE=2.0\n\n+Y 1 -X 2\n")
+    let p0 = rgb_to_rgbe(4.0, 0.0, 0.0)
+    let p1 = rgb_to_rgbe(0.0, 8.0, 0.0)
+    pos_hdr.push_bytes(p0)
+    pos_hdr.push_bytes(p1)
+    let d_exp = decode(pos_hdr.view_of(), Limits.default())?
+    assert (d_exp.pixels[0] - 0.0).abs() < 1.0e-4 && (d_exp.pixels[1] - 4.0).abs() < 0.05
+    assert (d_exp.pixels[3] - 2.0).abs() < 0.05
+
+    // Cumulative EXPOSURE overflow / underflow / subnormal must fail loudly
+    let ovf_hdr = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nEXPOSURE=1e30\nEXPOSURE=1e30\n\n-Y 1 +X 1\n\x00\x00\x00\x00")
+    let ro = try { decode(ovf_hdr.view_of(), Limits.default())? }
+    assert ro.is_err()
+    let sub_hdr = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nEXPOSURE=1e-40\n\n-Y 1 +X 1\n\x00\x00\x00\x00")
+    let rs = try { decode(sub_hdr.view_of(), Limits.default())? }
+    assert rs.is_err()
+
+    // Missing FORMAT= and bad magic and huge bomb rejected
+    let no_fmt = std.bytes.of_str("#?RADIANCE\n\n-Y 2 +X 2\n")
+    let rf = try { decode(no_fmt.view_of(), Limits.default())? }
+    assert rf.is_err()
+    let bad = std.bytes.of_str("#?NOPE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n")
+    let r1 = try { decode(bad.view_of(), Limits.default())? }
+    assert r1.is_err()
+    let bomb = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 100000 +X 100000\n")
+    let r2 = try { decode(bomb.view_of(), Limits.default())? }
+    assert r2.is_err()
+}
+
+test "old-style multi-byte RLE 256-pixel run decodes cleanly" {
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 257\n")
+    let p = rgb_to_rgbe(1.0, 2.0, 4.0)
+    hdr.push_bytes(p)
+    // Repeat previous pixel 256 times: [1,1,1,0] (low byte 0), [1,1,1,1] (high byte 1)
+    let r0: [u8; 4] = [1, 1, 1, 0]
+    let r1: [u8; 4] = [1, 1, 1, 1]
+    hdr.push_bytes(r0)
+    hdr.push_bytes(r1)
+    let img = decode(hdr.view_of(), Limits.default())?
+    assert img.w == 257 && img.h == 1
+    assert (img.pixels[256 * 3] - 1.0).abs() < 0.02
+    assert (img.pixels[256 * 3 + 1] - 2.0).abs() < 0.04
+    assert (img.pixels[256 * 3 + 2] - 4.0).abs() < 0.06
+}
+
+test "equirect, cubemap nearest texel, directional SH9, and prefilter guards" {
+    // Constant sky SH9 energy conservation
+    let sky = Image.new(32, 16)?
+    for i in 0..(32 * 16) {
+        sky.pixels[i * 3] = 2.0
+        sky.pixels[i * 3 + 1] = 1.5
+        sky.pixels[i * 3 + 2] = 0.5
+    }
+    let cm = equirect_to_cubemap(sky, 8)?
+    let sh = compute_sh9_irradiance(cm)
+    let up = eval_sh9(sh, math.Vec3.Y)
+    let side = eval_sh9(sh, math.Vec3.X)
+    assert (up[0] - 2.0).abs() < 0.05 && (up[1] - 1.5).abs() < 0.05 && (up[2] - 0.5).abs() < 0.05
+    assert (side[0] - 2.0).abs() < 0.05
+
+    // Directional sky (+Y bright, -Y dark) tests l=1 sign convention
+    let dir_sky = Image.new(32, 16)?
+    for y in 0..8 {
+        for x in 0..32 {
+            let i = (y * 32 + x) * 3
+            dir_sky.pixels[i] = 4.0
+            dir_sky.pixels[i + 1] = 4.0
+            dir_sky.pixels[i + 2] = 4.0
+        }
+    }
+    let dcm = equirect_to_cubemap(dir_sky, 8)?
+    let dsh = compute_sh9_irradiance(dcm)
+    let dup = eval_sh9(dsh, math.Vec3.Y)
+    let ddn = eval_sh9(dsh, math.Vec3.new(0.0, -1.0, 0.0))
+    assert dup[0] > 3.0 && ddn[0] < 0.6
+
+    // Prefilter shift-overflow & OOM guards
+    let pref = prefilter_specular(cm, 8, 3, 16)?
+    assert pref.mips.len() == 3
+    let bad_mip = try { prefilter_specular(cm, 64, 33, 16)? }
+    assert bad_mip.is_err()
+    let bad_sz = try { prefilter_specular(cm, 4096, 2, 16)? }
+    assert bad_sz.is_err()
+
+    // Exact cubemap texel center without -0.5 shift (+Z face: 2x2)
+    let f2: Vec<Vec<f32>> = []
+    for f in 0..6 {
+        let fd = Vec.filled<f32>(2 * 2 * 3, 0.0)
+        if f == 4 {
+            // (0,0)=red, (1,0)=green, (0,1)=blue, (1,1)=white
+            fd[0] = 1.0
+            fd[3 + 1] = 1.0
+            fd[6 + 2] = 1.0
+            fd[9] = 1.0; fd[10] = 1.0; fd[11] = 1.0
+        }
+        f2.push(move fd)
+    }
+    let cm2 = Cubemap { face_size: 2, faces: f2 }
+    // Direction pointing slightly right & up on +Z -> u=+0.5, v=-0.5 -> texel (1,0) = green
+    let g = sample_cubemap(cm2, math.Vec3.new(0.5, 0.5, 1.0))
+    assert g[1] > 0.9 && g[0] < 0.1
+}

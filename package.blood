@@ -1,0 +1,8 @@
+Package {
+    name: "hdr"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "math", source: .Blood }
+    ]
+    caps: []
+}

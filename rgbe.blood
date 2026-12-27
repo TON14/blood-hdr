@@ -1,0 +1,399 @@
+namespace hdr
+
+// Pure-Blood Radiance .hdr (RGBE, `32-bit_rle_rgbe`) decoder & encoder.
+// Supports new-style adaptive per-channel RLE scanlines, old-style RLE (incl. multi-byte runs),
+// flat uncompressed scanlines, EXPOSURE scaling (accumulated in f64), and all 4 orientations.
+
+priv fn ldexp_f32(x: f32, exp: i32) -> f32 {
+    x * std.f32.exp2(exp.to_f32())
+}
+
+pub fn rgbe_to_rgb(r: u8, g: u8, b: u8, e: u8) -> [f32; 3] {
+    if e == 0 {
+        return [0.0, 0.0, 0.0]
+    }
+    let scale = ldexp_f32(1.0, e.to_i32() - 128 - 8)
+    [r.to_f32() * scale, g.to_f32() * scale, b.to_f32() * scale]
+}
+
+pub fn rgb_to_rgbe(r_in: f32, g_in: f32, b_in: f32) -> [u8; 4] {
+    let r = if std.f32.is_nan(r_in) || r_in <= 0.0 {
+        0.0
+    } else if std.f32.is_infinite(r_in) {
+        std.f32.MAX
+    } else {
+        r_in
+    }
+    let g = if std.f32.is_nan(g_in) || g_in <= 0.0 {
+        0.0
+    } else if std.f32.is_infinite(g_in) {
+        std.f32.MAX
+    } else {
+        g_in
+    }
+    let b = if std.f32.is_nan(b_in) || b_in <= 0.0 {
+        0.0
+    } else if std.f32.is_infinite(b_in) {
+        std.f32.MAX
+    } else {
+        b_in
+    }
+    let maxc = std.f32.max(r, std.f32.max(g, b))
+    if maxc < 1.0e-32 {
+        return [0, 0, 0, 0]
+    }
+    // Extract binary exponent such that maxc = m * 2^exp with m in [0.5, 1.0)
+    let bits = std.f32.to_bits(maxc)
+    let raw_exp = ((bits >> 23) & 0xFF).to_i32()
+    let exp = raw_exp - 126
+    let m = maxc * std.f32.exp2((-exp).to_f32())
+    if m >= 1.0 {
+        m = m * 0.5
+        exp = exp + 1
+    } else if m < 0.5 {
+        m = m * 2.0
+        exp = exp - 1
+    }
+    let eb = exp + 128
+    if eb <= 0 {
+        return [0, 0, 0, 0]
+    }
+    if eb > 255 {
+        // Preserve hue/chromaticity when clamping extreme values above RGBE max exponent
+        let hue_scale = 255.0 / maxc
+        return [
+            std.f32.clamp(r * hue_scale, 0.0, 255.0).to_u8(),
+            std.f32.clamp(g * hue_scale, 0.0, 255.0).to_u8(),
+            std.f32.clamp(b * hue_scale, 0.0, 255.0).to_u8(),
+            255,
+        ]
+    }
+    let scale = (m * 256.0) / maxc
+    [
+        std.f32.clamp(r * scale, 0.0, 255.0).to_u8(),
+        std.f32.clamp(g * scale, 0.0, 255.0).to_u8(),
+        std.f32.clamp(b * scale, 0.0, 255.0).to_u8(),
+        eb.to_u8(),
+    ]
+}
+
+priv fn read_line_pos(bytes: [u8], pos: u64, limit: u64) -> (u64, u64, u64) fails { Error } {
+    let end = pos
+    while end < bytes.len() && end - pos < limit {
+        if bytes[end] == 10 {
+            let line_end = if end > pos && bytes[end - 1] == 13 { end - 1 } else { end }
+            return (pos, line_end, end + 1)
+        }
+        end = end + 1
+    }
+    fail Error.new("unterminated or overly long HDR header line")
+}
+
+priv fn parse_u32_ascii(s: str) -> u32 fails { Error } {
+    if s.len() == 0 { fail Error.new("empty HDR dimension") }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 48 || ch > 57 { fail Error.new("invalid HDR dimension digit") }
+        v = v * 10 + (ch - 48).to_u64()
+        if v > u32.MAX.to_u64() { fail Error.new("HDR dimension overflow") }
+    }
+    v.to_u32()
+}
+
+priv fn parse_resolution(line: str) -> (u32, u32, bool, bool) fails { Error } {
+    let parts = line.split(" ")
+    let toks: Vec<str> = []
+    for p in parts {
+        if p.len() > 0 { toks.push(p.clone()) }
+    }
+    if toks.len() != 4 {
+        fail Error.new("invalid HDR resolution string")
+    }
+    let y_sign = toks[0]
+    let x_sign = toks[2]
+    if (y_sign != "-Y" && y_sign != "+Y") || (x_sign != "+X" && x_sign != "-X") {
+        fail Error.new("unsupported HDR axis orientation (expected +/-Y H +/-X W)")
+    }
+    let h = parse_u32_ascii(toks[1])?
+    let w = parse_u32_ascii(toks[3])?
+    let flip_y = y_sign == "+Y"
+    let flip_x = x_sign == "-X"
+    (w, h, flip_x, flip_y)
+}
+
+priv fn decode_old_style(bytes: [u8], pos: u64, w: u64, mut row: [u8]) -> u64 fails { Error } {
+    let p = pos
+    let x: u64 = 0
+    let shift: u64 = 0
+    let pending_run = false
+    while x < w {
+        if p > bytes.len() || 4 > bytes.len() - p {
+            fail Error.new("HDR old-style scanline truncated")
+        }
+        let r = bytes[p]
+        let g = bytes[p + 1]
+        let b = bytes[p + 2]
+        let e = bytes[p + 3]
+        p = p + 4
+        if r == 1 && g == 1 && b == 1 {
+            if x == 0 || shift >= 24 {
+                fail Error.new("HDR old-style RLE run invalid")
+            }
+            let count = e.to_u64() << shift.to_u8()
+            if count > w - x {
+                fail Error.new("HDR old-style RLE run exceeds scanline")
+            }
+            if count > 0 {
+                let pr = row[(x - 1) * 4]
+                let pg = row[(x - 1) * 4 + 1]
+                let pb = row[(x - 1) * 4 + 2]
+                let pe = row[(x - 1) * 4 + 3]
+                for _ in 0..count {
+                    row[x * 4] = pr
+                    row[x * 4 + 1] = pg
+                    row[x * 4 + 2] = pb
+                    row[x * 4 + 3] = pe
+                    x = x + 1
+                }
+                pending_run = false
+            } else {
+                // Base-256 multi-byte run count (e.g. 256 encoded as [1,1,1,0] then [1,1,1,1])
+                pending_run = true
+            }
+            shift = shift + 8
+        } else {
+            if pending_run {
+                fail Error.new("HDR old-style RLE zero run not continued")
+            }
+            row[x * 4] = r
+            row[x * 4 + 1] = g
+            row[x * 4 + 2] = b
+            row[x * 4 + 3] = e
+            x = x + 1
+            shift = 0
+        }
+    }
+    if pending_run {
+        fail Error.new("HDR old-style RLE unterminated zero run")
+    }
+    p
+}
+
+priv fn decode_scanline(bytes: [u8], pos: u64, w: u64, mut row: [u8]) -> u64 fails { Error } {
+    if w < 8 || w > 0x7FFF {
+        return decode_old_style(bytes, pos, w, mut row)?
+    }
+    if pos > bytes.len() || 4 > bytes.len() - pos {
+        fail Error.new("HDR scanline header truncated")
+    }
+    let b0 = bytes[pos]
+    let b1 = bytes[pos + 1]
+    let b2 = bytes[pos + 2]
+    let b3 = bytes[pos + 3]
+    // Check new-style adaptive RLE header: [2, 2, w_hi, w_lo]
+    if b0 == 2 && b1 == 2 && (b2 & 0x80) == 0 {
+        let sw = (b2.to_u64() << 8) | b3.to_u64()
+        if sw != w {
+            fail Error.new("HDR RLE scanline width mismatch")
+        }
+        let p = pos + 4
+        for ch in 0..4 {
+            let x: u64 = 0
+            while x < w {
+                if p >= bytes.len() { fail Error.new("HDR RLE scanline truncated") }
+                let code = bytes[p]
+                p = p + 1
+                if code > 128 {
+                    let count = (code - 128).to_u64()
+                    if count == 0 || count > w - x || p >= bytes.len() {
+                        fail Error.new("HDR RLE run exceeds scanline bounds")
+                    }
+                    let val = bytes[p]
+                    p = p + 1
+                    for _ in 0..count {
+                        row[x * 4 + ch] = val
+                        x = x + 1
+                    }
+                } else {
+                    let count = code.to_u64()
+                    if count == 0 || count > w - x || p > bytes.len() || count > bytes.len() - p {
+                        fail Error.new("HDR RLE literal exceeds scanline bounds")
+                    }
+                    for _ in 0..count {
+                        row[x * 4 + ch] = bytes[p]
+                        p = p + 1
+                        x = x + 1
+                    }
+                }
+            }
+        }
+        return p
+    }
+    decode_old_style(bytes, pos, w, mut row)?
+}
+
+pub fn decode(bytes: [u8], limits: Limits) -> Image fails { Error } {
+    if bytes.len() < 11 {
+        fail Error.new("HDR file too short")
+    }
+    let pos: u64 = 0
+    let (h0, h1, next0) = read_line_pos(bytes, pos, limits.max_header_bytes)?
+    let magic = try {
+        std.text.from_utf8_slice(bytes[h0..h1])?
+    } catch {
+        _ => fail Error.new("invalid UTF-8 in HDR magic")
+    }
+    if magic != "#?RADIANCE" && magic != "#?RGBE" {
+        fail Error.new("invalid HDR magic header")
+    }
+    pos = next0
+    let has_format = false
+    let exposure: f64 = 1.0
+    while true {
+        if pos >= limits.max_header_bytes {
+            fail Error.new("HDR header exceeds byte limit")
+        }
+        let (ls, le, next_p) = read_line_pos(bytes, pos, limits.max_header_bytes - pos)?
+        pos = next_p
+        if le == ls { break }
+        let line_res = try {
+            std.text.from_utf8_slice(bytes[ls..le])?
+        }
+        let line = match line_res {
+            .Ok(s) => s,
+            .Err(_) => fail Error.new("invalid UTF-8 in HDR header line"),
+        }
+        if line.starts_with("FORMAT=") {
+            if line != "FORMAT=32-bit_rle_rgbe" {
+                fail Error.new("unsupported HDR format (expected 32-bit_rle_rgbe)")
+            }
+            has_format = true
+        } else if line.starts_with("EXPOSURE=") {
+            let val_s = line[9..line.len()].trim()
+            let parsed_res = try { std.num.parse_f64(val_s)? }
+            match parsed_res {
+                .Ok(parsed) => {
+                    if !std.f64.is_finite(parsed) || !(parsed > 0.0) {
+                        fail Error.new("invalid HDR EXPOSURE value")
+                    }
+                    exposure = exposure * parsed
+                    if !std.f64.is_finite(exposure) || !(exposure > 0.0) {
+                        fail Error.new("cumulative HDR EXPOSURE overflow or underflow")
+                    }
+                },
+                .Err(_) => fail Error.new("malformed HDR EXPOSURE value"),
+            }
+        }
+    }
+    let inv_exp64 = 1.0 / exposure
+    let inv_exp = inv_exp64.to_f32()
+    if !std.f32.is_finite(inv_exp) || !(inv_exp > 0.0) {
+        fail Error.new("HDR inverse exposure out of finite f32 range")
+    }
+    if !has_format {
+        fail Error.new("missing FORMAT=32-bit_rle_rgbe header")
+    }
+    let (rs, re, data_pos) = read_line_pos(bytes, pos, 256)?
+    pos = data_pos
+    let res_line = try {
+        std.text.from_utf8_slice(bytes[rs..re])?
+    } catch {
+        _ => fail Error.new("invalid UTF-8 in HDR resolution line")
+    }
+    let (w, h, flip_x, flip_y) = parse_resolution(res_line)?
+    if w == 0 || h == 0 || w > limits.max_dim || h > limits.max_dim {
+        fail Error.new("HDR dimensions out of limits")
+    }
+    if limits.max_pixels / w.to_u64() < h.to_u64() {
+        fail Error.new("HDR pixel count exceeds limit")
+    }
+    let img = Image.new(w, h)?
+    let w64 = w.to_u64()
+    let row = std.bytes.Bytes.zeroed(w64 * 4).into_vec()
+    for y in 0..h.to_u64() {
+        pos = decode_scanline(bytes, pos, w64, mut row.view_of_mut())?
+        let dst_y = if flip_y { h.to_u64() - 1 - y } else { y }
+        let row_off = dst_y * w64 * 3
+        for x in 0..w64 {
+            let dst_x = if flip_x { w64 - 1 - x } else { x }
+            let rgb = rgbe_to_rgb(row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3])
+            let pi = row_off + dst_x * 3
+            img.pixels[pi] = rgb[0] * inv_exp
+            img.pixels[pi + 1] = rgb[1] * inv_exp
+            img.pixels[pi + 2] = rgb[2] * inv_exp
+        }
+    }
+    img
+}
+
+pub fn encode(img: Image, rle: bool) -> Vec<u8> fails { Error } {
+    if img.w == 0 || img.h == 0 || (u64.MAX / 3) / img.w.to_u64() < img.h.to_u64() {
+        fail Error.new("HDR encode dimensions invalid")
+    }
+    let npix = img.w.to_u64() * img.h.to_u64()
+    if img.pixels.len() < npix * 3 {
+        fail Error.new("HDR pixel buffer too short")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${img.h} +X ${img.w}\n")
+    let w = img.w.to_u64()
+    let use_rle = rle && w >= 8 && w <= 0x7FFF
+    let row = std.bytes.Bytes.zeroed(w * 4).into_vec()
+    for y in 0..img.h.to_u64() {
+        let base = y * w * 3
+        for x in 0..w {
+            let pi = base + x * 3
+            let rgbe = rgb_to_rgbe(img.pixels[pi], img.pixels[pi + 1], img.pixels[pi + 2])
+            row[x * 4] = rgbe[0]
+            row[x * 4 + 1] = rgbe[1]
+            row[x * 4 + 2] = rgbe[2]
+            row[x * 4 + 3] = rgbe[3]
+        }
+        // If flat mode happens to produce the [2, 2, w_hi, w_lo] magic sentinel on pixel 0,
+        // automatically encode this scanline with RLE so decoders never misread it.
+        let flat_collides = !use_rle && w >= 8 && w <= 0x7FFF &&
+            row[0] == 2 && row[1] == 2 && row[2] == ((w >> 8) & 0xFF).to_u8() && row[3] == (w & 0xFF).to_u8()
+        if !use_rle && !flat_collides {
+            out.push_bytes(row.view_of())
+        } else {
+            out.push_byte(2)
+            out.push_byte(2)
+            out.push_byte(((w >> 8) & 0xFF).to_u8())
+            out.push_byte((w & 0xFF).to_u8())
+            for ch in 0..4 {
+                let i: u64 = 0
+                while i < w {
+                    let v0 = row[i * 4 + ch]
+                    let j = i + 1
+                    while j < w && j - i < 127 && row[j * 4 + ch] == v0 {
+                        j = j + 1
+                    }
+                    if j - i >= 4 {
+                        out.push_byte((128 + (j - i)).to_u8())
+                        out.push_byte(v0)
+                        i = j
+                    } else {
+                        let k = i
+                        while k < w && k - i < 128 {
+                            let kv = row[k * 4 + ch]
+                            let r2 = k + 1
+                            while r2 < w && r2 - k < 4 && row[r2 * 4 + ch] == kv {
+                                r2 = r2 + 1
+                            }
+                            if r2 - k >= 4 { break }
+                            k = k + 1
+                        }
+                        if k == i { k = i + 1 }
+                        out.push_byte((k - i).to_u8())
+                        for m in i..k {
+                            out.push_byte(row[m * 4 + ch])
+                        }
+                        i = k
+                    }
+                }
+            }
+        }
+    }
+    out.into_vec()
+}

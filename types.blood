@@ -1,0 +1,56 @@
+namespace hdr
+
+pub struct Error {
+    pub message: str
+}
+
+pub fn Error.new(move message: str) -> Error {
+    Error { message }
+}
+
+@derive(Copy)
+pub struct Limits {
+    pub max_dim: u32
+    pub max_pixels: u64
+    pub max_header_bytes: u64
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_dim: 16384,
+        max_pixels: 67108864, // 64 MP
+        max_header_bytes: 65536,
+    }
+}
+
+/// Linear floating-point RGB image (row-major top-to-bottom, 3 `f32` per pixel).
+pub struct Image {
+    pub w: u32
+    pub h: u32
+    pub pixels: Vec<f32>
+}
+
+pub fn Image.new(w: u32, h: u32) -> Image fails { Error } {
+    if w == 0 || h == 0 || (u64.MAX / 3) / w.to_u64() < h.to_u64() {
+        fail Error.new("HDR image dimensions invalid or overflow")
+    }
+    let n = w.to_u64() * h.to_u64() * 3
+    Image { w, h, pixels: Vec.filled<f32>(n, 0.0) }
+}
+
+/// 6-face floating-point cubemap in standard order: +X, -X, +Y, -Y, +Z, -Z.
+pub struct Cubemap {
+    pub face_size: u32
+    pub faces: Vec<Vec<f32>>
+}
+
+/// Order-2 spherical harmonics diffuse irradiance coefficients (9 RGB terms).
+pub struct Sh9 {
+    pub coeffs: [[f32; 3]; 9]
+}
+
+/// GGX prefiltered specular cubemap mip chain (roughness = mip / (mip_count - 1)).
+pub struct PrefilteredEnv {
+    pub base_size: u32
+    pub mips: Vec<Cubemap>
+}
