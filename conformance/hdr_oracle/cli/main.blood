@@ -1,0 +1,44 @@
+namespace hdr_oracle_cli
+
+priv fn outln(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { _ => () }
+}
+
+priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        outln("usage: hdr_oracle_cli <decode|roundtrip> <in.hdr> <out>")
+        return 2
+    }
+    let mode = args[0]
+    let in_p = args[1]
+    let out_p = args[2]
+    let raw = try { std.sys.Fs.read(in_p)? } catch { e => { outln("read error: ${e}"); return 1 } }
+    let img = try { hdr.decode(raw.view_of(), hdr.Limits.default())? } catch { e => { outln("decode error: ${e.message}"); return 1 } }
+    if mode == "decode" {
+        let out = std.bytes.Bytes.with_capacity(8 + img.pixels.len() * 4)
+        out.push_u32_le(img.w)
+        out.push_u32_le(img.h)
+        for v in img.pixels { out.push_u32_le(std.f32.to_bits(v)) }
+        let buf = out.into_vec()
+        try { std.sys.Fs.write(out_p, buf)? } catch { e => { outln("write error: ${e}"); return 1 } }
+        let cm = try { hdr.equirect_to_cubemap(img, 8)? } catch { e => { outln("cube error: ${e.message}"); return 1 } }
+        let sh = hdr.compute_sh9_irradiance(cm)
+        let _ = hdr.eval_sh9(sh, math.Vec3.Y)
+        outln("ok ${img.w}x${img.h}")
+        return 0
+    } else if mode == "roundtrip" {
+        let enc = try { hdr.encode(img, true)? } catch { e => { outln("encode error: ${e.message}"); return 1 } }
+        try { std.sys.Fs.write(out_p, enc)? } catch { e => { outln("write error: ${e}"); return 1 } }
+        outln("ok rt ${enc.len()}")
+        return 0
+    }
+    outln("unknown mode")
+    2
+}
+
+pub fn main() {
+    let code = provide { std.sys.Host } { run() }
+    if code != 0 { assert false }
+}

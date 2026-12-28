@@ -1,0 +1,18 @@
+namespace hdr_wasm_smoke
+
+@export("hdr_smoke_probe")
+pub fn hdr_smoke_probe(input: [u8]) -> i32 {
+    let img = try { hdr.decode(input, hdr.Limits.default())? } catch { _ => return -1 }
+    let encoded = try { hdr.encode(img, true)? } catch { _ => return -2 }
+    if encoded.len() == 0 {
+        return -3
+    }
+    let cm = try { hdr.equirect_to_cubemap(img, 8)? } catch { _ => return -4 }
+    let sh = hdr.compute_sh9_irradiance(cm)
+    let up = hdr.eval_sh9(sh, math.Vec3.Y)
+    let pref = try { hdr.prefilter_specular(cm, 8, 2, 4)? } catch { _ => return -5 }
+    if pref.mips.len() != 2 || !(up[0] >= -1.0e30 && up[0] <= 1.0e30) {
+        return -6
+    }
+    img.w.to_i32()
+}

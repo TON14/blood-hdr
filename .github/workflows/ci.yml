@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Read pinned Blood toolchain
+        id: pin
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          data = json.loads(pathlib.Path("conformance/pinned-commits.json").read_text(encoding="utf-8"))
+          bt = data["blood_toolchain"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"blood_tag={bt['tag']}\n")
+              out.write(f"blood_url={bt['url']}\n")
+              out.write(f"blood_sha256={bt['sha256']}\n")
+          PY
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.blood/toolchains/${{ steps.pin.outputs.blood_tag }}
+          key: ${{ runner.os }}-blood-${{ steps.pin.outputs.blood_tag }}-${{ steps.pin.outputs.blood_sha256 }}
+
+      - name: Install Blood toolchain
+        env:
+          BLOOD_TAG: ${{ steps.pin.outputs.blood_tag }}
+          BLOOD_URL: ${{ steps.pin.outputs.blood_url }}
+          BLOOD_SHA256: ${{ steps.pin.outputs.blood_sha256 }}
+        run: |
+          set -euo pipefail
+          TC_DIR="$HOME/.blood/toolchains/$BLOOD_TAG"
+          if [ ! -x "$TC_DIR/blood" ]; then
+            ARCHIVE="$RUNNER_TEMP/blood-${BLOOD_TAG}.tar.gz"
+            curl -fsSL "$BLOOD_URL" -o "$ARCHIVE"
+            echo "$BLOOD_SHA256  $ARCHIVE" | sha256sum -c -
+            mkdir -p "$TC_DIR"
+            tar -xzf "$ARCHIVE" -C "$TC_DIR"
+            rm -f "$ARCHIVE"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/$BLOOD_TAG" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure clang and wasm-ld
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+
+      - name: Check, lint, and test
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check
+          blood lint
+          blood test
+
+      - name: Build WASM smoke cdylib and verify zero imports
+        run: |
+          set -euo pipefail
+          WS_DIR="$RUNNER_TEMP/hdr-wasm-ws"
+          rm -rf "$WS_DIR"
+          mkdir -p "$WS_DIR/hdr"
+          python3 - "$PWD" "$WS_DIR/hdr" <<'PY'
+          import os, pathlib, shutil, sys
+          src_root = pathlib.Path(sys.argv[1])
+          dst_root = pathlib.Path(sys.argv[2])
+          excluded_dirs = {".git", "conformance", ".github", ".blood-cache", "target", "__pycache__"}
+          excluded_suffixes = {".wasm", ".o", ".so", ".dylib", ".a", ".pyc"}
+          excluded_names = {"conformance-report.json", "package.lock"}
+          for root, dirs, files in os.walk(src_root):
+              dirs[:] = [d for d in sorted(dirs) if d not in excluded_dirs]
+              rel = pathlib.Path(root).relative_to(src_root)
+              for name in sorted(files):
+                  if name in excluded_names:
+                      continue
+                  src = pathlib.Path(root) / name
+                  if src.suffix in excluded_suffixes:
+                      continue
+                  dst = dst_root / rel / name
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(src, dst)
+          PY
+          if [ -f package.lock ]; then
+            cp package.lock "$WS_DIR/package.lock"
+          fi
+          cp -r conformance/wasm_smoke "$WS_DIR/wasm_smoke"
+          printf 'Workspace {\n    members: ["hdr", "wasm_smoke"]\n}\n' > "$WS_DIR/workspace.blood"
+          WASM_OUT="$RUNNER_TEMP/hdr_smoke.wasm"
+          (cd "$WS_DIR" && blood build hdr_wasm_smoke --target wasm32-unknown-unknown --emit cdylib --release --opt z -o "$WASM_OUT")
+          python3 conformance/check_wasm_imports.py "$WASM_OUT" --require-export hdr_smoke_probe

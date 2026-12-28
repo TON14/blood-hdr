@@ -1,0 +1,10 @@
+Package {
+    name: "hdr_wasm_smoke"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "hdr" }
+        Dep { name: "math", source: .Blood }
+    ]
+    caps: []
+    ffi: Ffi { symbols: ["hdr_smoke_probe"] }
+}
