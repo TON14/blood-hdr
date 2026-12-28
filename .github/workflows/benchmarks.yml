@@ -15,6 +15,7 @@ concurrency:
 jobs:
   benchmarks:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -75,7 +76,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld
-          python3 -m pip install --disable-pip-version-check numpy
+          python3 -m pip install --disable-pip-version-check "numpy>=2.0,<3"
 
       - name: Run benchmarks (blood-bench-v1)
         run: |

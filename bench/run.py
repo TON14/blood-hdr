@@ -75,14 +75,19 @@ int main(int argc, char **argv) {
     size_t warmup = (size_t)strtoull(argv[2], NULL, 10);
     size_t batches = (size_t)strtoull(argv[3], NULL, 10);
     size_t iters = (size_t)strtoull(argv[4], NULL, 10);
+    if (batches < 1 || iters < 1) {
+        fprintf(stderr, "batches and iters must be >= 1\n");
+        return 2;
+    }
 
     FILE *fp = fopen(path, "rb");
     if (!fp) { perror("fopen"); return 1; }
-    fseek(fp, 0, SEEK_END);
+    if (fseek(fp, 0, SEEK_END) != 0) { perror("fseek"); fclose(fp); return 1; }
     long sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
+    if (sz <= 0) { fprintf(stderr, "invalid file size\n"); fclose(fp); return 1; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { perror("fseek"); fclose(fp); return 1; }
     unsigned char *buf = (unsigned char *)malloc((size_t)sz);
-    if (!buf || fread(buf, 1, (size_t)sz, fp) != (size_t)sz) { perror("read"); return 1; }
+    if (!buf || fread(buf, 1, (size_t)sz, fp) != (size_t)sz) { perror("read"); fclose(fp); free(buf); return 1; }
     fclose(fp);
 
     int w = 0, h = 0, comp = 0;
@@ -165,17 +170,13 @@ fn fnv_mix_u32(mut h: u64, x: u32) -> u64 {
     h
 }
 
-fn decode_once(data: &[u8]) -> (u32, u32, Vec<f32>) {
+fn decode_once(data: &[u8]) -> (u32, u32, Vec<u8>) {
     let dec = HdrDecoder::new(Cursor::new(data)).expect("hdr header");
     let (w, h) = dec.dimensions();
     let total = dec.total_bytes() as usize;
     let mut bytes = vec![0u8; total];
     dec.read_image(&mut bytes).expect("hdr decode");
-    let mut floats = Vec::with_capacity(total / 4);
-    for ch in bytes.chunks_exact(4) {
-        floats.push(f32::from_ne_bytes([ch[0], ch[1], ch[2], ch[3]]));
-    }
-    (w, h, floats)
+    (w, h, bytes)
 }
 
 fn main() {
@@ -188,24 +189,29 @@ fn main() {
     let warmup: usize = args[2].parse().unwrap();
     let batches: usize = args[3].parse().unwrap();
     let iters: usize = args[4].parse().unwrap();
+    if batches < 1 || iters < 1 {
+        eprintln!("batches and iters must be >= 1");
+        std::process::exit(2);
+    }
 
     for _ in 0..warmup {
-        let (_, _, px) = decode_once(black_box(&data));
-        black_box(px[0].to_bits());
+        let (_, _, bytes) = decode_once(black_box(&data));
+        black_box(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
     }
 
     let mut samples = Vec::with_capacity(batches);
     for _ in 0..batches {
         let t0 = Instant::now();
         for _ in 0..iters {
-            let (_, _, px) = decode_once(black_box(&data));
-            black_box(px[0].to_bits());
+            let (_, _, bytes) = decode_once(black_box(&data));
+            black_box(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
         }
         samples.push((t0.elapsed().as_nanos() / iters as u128) as u64);
     }
-    let (w, h, px) = decode_once(&data);
+    let (w, h, bytes) = decode_once(&data);
     let mut hash: u64 = 14695981039346656037;
-    for v in &px {
+    for ch in bytes.chunks_exact(4) {
+        let v = f32::from_ne_bytes([ch[0], ch[1], ch[2], ch[3]]);
         hash = fnv_mix_u32(hash, v.to_bits());
     }
     samples.sort_unstable();
@@ -237,19 +243,21 @@ const iters = Number(process.argv[6]);
   let last = 0;
   for (let i = 0; i < warmup; i++) {
     last = e.hdr_decode_bench(ptr, hdrBytes.length);
-    if (last === -1 || last === -2) throw new Error(`hdr_decode_bench failed: ${last}`);
+    if (last < 0) throw new Error(`hdr_decode_bench failed during warmup: ${last}`);
   }
   const samples = [];
   for (let b = 0; b < batches; b++) {
     const t0 = process.hrtime.bigint();
     for (let i = 0; i < iters; i++) {
       last = e.hdr_decode_bench(ptr, hdrBytes.length);
+      if (last < 0) throw new Error(`hdr_decode_bench failed during timing: ${last}`);
     }
     const t1 = process.hrtime.bigint();
     samples.push(Number((t1 - t0) / BigInt(iters)));
   }
   const parProbe = e.hdr_par_probe(ptr, hdrBytes.length);
   e.blood_free(ptr, hdrBytes.length);
+  if (parProbe !== 2) throw new Error(`hdr_par_probe returned ${parProbe}, expected 2`);
   samples.sort((a, b) => a - b);
   const med = samples[Math.floor(samples.length / 2)];
   const p95 = samples[Math.floor(((samples.length - 1) * 95) / 100)];
@@ -267,34 +275,48 @@ const iters = Number(process.argv[6]);
 """
 
 
-def run_with_rss(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 300) -> tuple[str, int]:
-    """Run subprocess and return (stdout_text, peak_rss_kb)."""
+def _gnu_time_path() -> str | None:
     time_bin = shutil.which("/usr/bin/time")
-    if time_bin:
-        with tempfile.NamedTemporaryFile(suffix=".rss", delete=False) as tf:
-            rss_file = pathlib.Path(tf.name)
-        try:
-            proc = subprocess.run([time_bin, "-f", "%M", "-o", str(rss_file), *cmd], capture_output=True, text=True, env=env, timeout=timeout)
-            if proc.returncode != 0:
-                raise RuntimeError(f"command failed (rc={proc.returncode}): {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}")
-            raw_rss = rss_file.read_text(encoding="utf-8").strip().splitlines()
-            rss_kb = int(raw_rss[-1]) if raw_rss else 0
-            return proc.stdout, rss_kb
-        finally:
-            rss_file.unlink(missing_ok=True)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-    _, status, rusage = os.wait4(proc.pid, 0)
-    stdout = proc.stdout.read() if proc.stdout else ""
-    stderr = proc.stderr.read() if proc.stderr else ""
-    if proc.stdout:
-        proc.stdout.close()
-    if proc.stderr:
-        proc.stderr.close()
-    rc = os.waitstatus_to_exitcode(status)
-    if rc != 0:
-        raise RuntimeError(f"command failed (rc={rc}): {' '.join(cmd)}\n{stdout}\n{stderr}")
-    rss_kb = int(rusage.ru_maxrss // 1024) if sys.platform == "darwin" else int(rusage.ru_maxrss)
-    return stdout, rss_kb
+    if not time_bin:
+        return None
+    try:
+        probe = subprocess.run([time_bin, "--version"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    combined = (probe.stdout or "") + (probe.stderr or "")
+    return time_bin if probe.returncode == 0 and "GNU" in combined else None
+
+
+_GNU_TIME = _gnu_time_path()
+
+_RSS_WRAPPER = (
+    "import pathlib, resource, subprocess, sys; "
+    "rss_out = pathlib.Path(sys.argv[1]); "
+    "p = subprocess.run(sys.argv[2:]); "
+    "ru = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss; "
+    "rss_kb = ru // 1024 if sys.platform == 'darwin' else ru; "
+    "rss_out.write_text(str(int(rss_kb)), encoding='utf-8'); "
+    "sys.exit(p.returncode)"
+)
+
+
+def run_with_rss(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 300) -> tuple[str, int]:
+    """Run subprocess safely (no pipe deadlock, enforced timeout) and return (stdout_text, peak_rss_kb)."""
+    with tempfile.NamedTemporaryFile(suffix=".rss", delete=False) as tf:
+        rss_file = pathlib.Path(tf.name)
+    try:
+        if _GNU_TIME:
+            wrapped = [_GNU_TIME, "-f", "%M", "-o", str(rss_file), *cmd]
+        else:
+            wrapped = [sys.executable, "-c", _RSS_WRAPPER, str(rss_file), *cmd]
+        proc = subprocess.run(wrapped, capture_output=True, text=True, env=env, timeout=timeout)
+        if proc.returncode != 0:
+            raise RuntimeError(f"command failed (rc={proc.returncode}): {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}")
+        raw_rss = rss_file.read_text(encoding="utf-8").strip().splitlines() if rss_file.is_file() else []
+        rss_kb = int(raw_rss[-1]) if raw_rss else 0
+        return proc.stdout, rss_kb
+    finally:
+        rss_file.unlink(missing_ok=True)
 
 
 def generate_workload_hdr(path: pathlib.Path, w: int, h: int) -> dict:
@@ -381,7 +403,11 @@ def fetch_and_build_stb(work_dir: pathlib.Path, stb_header: pathlib.Path | None)
         return {"status": "skipped", "reason": "no C compiler found"}
     hdr_path = work_dir / "stb_image.h"
     if stb_header is not None and stb_header.is_file():
-        shutil.copy2(stb_header, hdr_path)
+        data = stb_header.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != STB_SHA256:
+            return {"status": "failed", "reason": f"--stb-header sha256 mismatch: {digest} != {STB_SHA256}"}
+        hdr_path.write_bytes(data)
     else:
         try:
             data = urllib.request.urlopen(STB_URL, timeout=20).read()
@@ -394,7 +420,9 @@ def fetch_and_build_stb(work_dir: pathlib.Path, stb_header: pathlib.Path | None)
     src = work_dir / "stb_bench.c"
     src.write_text(C_HARNESS_SRC, encoding="utf-8")
     out_bin = work_dir / "stb_bench"
-    subprocess.run([cc, "-O3", "-march=x86-64-v3", "-DNDEBUG", str(src), "-o", str(out_bin), "-lm"], check=True, capture_output=True, text=True, timeout=120)
+    is_x86_64 = platform.machine() in ("x86_64", "AMD64")
+    c_flags = [cc, "-O3", *(["-march=x86-64-v3"] if is_x86_64 else []), "-DNDEBUG", str(src), "-o", str(out_bin), "-lm"]
+    subprocess.run(c_flags, check=True, capture_output=True, text=True, timeout=120)
     return out_bin
 
 
@@ -408,10 +436,12 @@ def build_rust_rivals(work_dir: pathlib.Path) -> tuple[pathlib.Path | dict, path
     (crate_dir / "Cargo.toml").write_text(RUST_CARGO_TOML, encoding="utf-8")
     (crate_dir / "src" / "main.rs").write_text(RUST_MAIN_RS, encoding="utf-8")
 
+    is_x86_64 = platform.machine() in ("x86_64", "AMD64")
+    cpu_flag = " -C target-cpu=x86-64-v3" if is_x86_64 else ""
     results: list[pathlib.Path | dict] = []
     for label, rustflags, target_dir in [
-        ("release", "-C target-cpu=x86-64-v3", crate_dir / "target_rel"),
-        ("release_overflow_checks", "-C overflow-checks=yes -C target-cpu=x86-64-v3", crate_dir / "target_ovf"),
+        ("release", cpu_flag.strip(), crate_dir / "target_rel"),
+        ("release_overflow_checks", f"-C overflow-checks=yes{cpu_flag}", crate_dir / "target_ovf"),
     ]:
         env = os.environ.copy()
         env["RUSTFLAGS"] = rustflags
@@ -614,8 +644,9 @@ def execute(args: argparse.Namespace, work_dir: pathlib.Path) -> int:
         js_path.write_text(NODE_WASM_BENCH_JS, encoding="utf-8")
         out_v8, rss_v8 = run_with_rss([node_bin, str(js_path), str(probe_wasm), str(hdr_path), "5", "10", "10"])
         vd = json.loads(out_v8.strip().splitlines()[-1])
+        v8_ok = int(vd["par_probe_ret"]) == 2 and int(vd["probe_ret"]) >= 0
         v8_info = {
-            "status": "ok",
+            "status": "ok" if v8_ok else "failed",
             "median_ns": vd["median_ns"],
             "p95_ns": vd["p95_ns"],
             "input_mb_s": mb_per_s(workload["input_bytes"], vd["median_ns"]),
@@ -623,7 +654,7 @@ def execute(args: argparse.Namespace, work_dir: pathlib.Path) -> int:
             "probe_ret": vd["probe_ret"],
             "par_probe_ret": vd["par_probe_ret"],
         }
-        print(f"  wasm_v8_decode:              {vd['median_ns']:>10d} ns/iter  {v8_info['input_mb_s']:6.1f} MB/s  rss={rss_v8} KiB  par_probe={vd['par_probe_ret']}")
+        print(f"  wasm_v8_decode:              {vd['median_ns']:>10d} ns/iter  {v8_info['input_mb_s']:6.1f} MB/s  rss={rss_v8} KiB  probe={vd['probe_ret']} par_probe={vd['par_probe_ret']} status={v8_info['status']}")
     else:
         v8_info = {"status": "skipped", "reason": "node not found"}
 
@@ -635,13 +666,16 @@ def execute(args: argparse.Namespace, work_dir: pathlib.Path) -> int:
                 cpu_model = line.split(":", 1)[1].strip()
                 break
 
-    # Verify parity across all scaling runs and any rival that ran cleanly.
+    # Verify parity across all scaling runs, V8 probe, and rivals.
+    # Only explicit "skipped" / "skipped_offline" bypass; "failed" MUST fail the run.
     scaling_ok = all(r["hash_parity"] == "exact" for wl in scaling.values() for r in wl["runs"])
     rivals_ok = all(
-        entry.get("status") != "ok" or entry.get("hash_parity") in ("reference", "exact", "numeric_midpoint_0.5")
+        (entry.get("status") in ("skipped", "skipped_offline"))
+        or (entry.get("status") == "ok" and entry.get("hash_parity") in ("reference", "exact", "numeric_midpoint_0.5"))
         for entry in decode_results.values()
     )
-    overall_ok = scaling_ok and rivals_ok
+    wasm_ok = v8_info.get("status") in ("ok", "skipped")
+    overall_ok = scaling_ok and rivals_ok and wasm_ok
 
     report = {
         "schema": "blood-bench-v1",

@@ -52,7 +52,7 @@ pub fn rgb_to_rgbe(r_in: f32, g_in: f32, b_in: f32) -> [u8; 4] {
         return [0, 0, 0, 0]
     }
     // Extract binary exponent so maxc = m * 2^exp with m in [0.5, 1.0), eb = exp + 128 = raw_exp + 2.
-    // Since maxc >= 1e-32 > FLT_MIN, raw_exp >= 21.
+    // Since maxc >= 1e-32 > FLT_MIN, raw_exp >= 20.
     let bits = std.f32.to_bits(maxc)
     let raw_exp = ((bits >> 23) & 0xFF).to_i32()
     let eb = raw_exp + 2

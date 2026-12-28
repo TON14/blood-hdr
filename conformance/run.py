@@ -149,8 +149,8 @@ def build_markdown_summary(report: dict, suites: list[dict]) -> str:
             lines.append(f"### hdr_oracle (tolerance: `max_rel <= {suite['tolerance_max_rel']:.0e}`)")
         else:
             lines.append(
-                f"### {suite['name']} (equirect `max_abs < {suite['tolerance_equirect_max_abs']:.0e}`, "
-                f"SH9 `< {suite['tolerance_sh9_max_abs']:.0e}`, prefilter `< {suite['tolerance_prefilter_max_abs']:.0e}`)"
+                f"### {suite['name']} (const_white: equirect `< {suite['tolerance_equirect_max_abs']:.0e}`, sky `1.0 ± {suite['tolerance_const_sky']:.0e}`, prefilter unmasked `< {suite['tolerance_prefilter_max_abs']:.0e}`; "
+                f"standard/extreme HDR: SH9 `< {suite['tolerance_sh9_max_abs']:.0e}` abs/rel, prefilter interior `< {suite['tolerance_prefilter_max_abs']:.0e}` abs/rel with seam `<= 1%` peak, `par == seq` bit-exact uint32)"
             )
         lines.extend(
             [

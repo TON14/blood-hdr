@@ -558,56 +558,6 @@ def np_radical_inverse_vdc(bits_arr: np.ndarray) -> np.ndarray:
     return b.astype(np.float64) * 2.3283064365386963e-10
 
 
-def np_prefilter_specular(faces: np.ndarray, base_size: int, mip_count: int, samples: int) -> list[np.ndarray]:
-    si = np.arange(samples, dtype=np.uint32)
-    xi_x = si.astype(np.float64) / float(samples)
-    xi_y = np_radical_inverse_vdc(si)
-    mips: list[np.ndarray] = []
-    for mip in range(mip_count):
-        size = max(1, base_size >> mip)
-        rough = float(mip) / float(mip_count - 1) if mip_count > 1 else 0.0
-        out = np.zeros((6, size, size, 3), dtype=np.float64)
-        if rough <= 0.001:
-            for f in range(6):
-                dirs, _, _ = np_face_dirs(f, size)
-                out[f] = np_sample_cubemap(faces.astype(np.float64), dirs)
-        else:
-            a = rough * rough
-            phi = 2.0 * math.pi * xi_x
-            cos_t = np.sqrt((1.0 - xi_y) / (1.0 + (a * a - 1.0) * xi_y))
-            sin_t = np.sqrt(np.maximum(1.0 - cos_t * cos_t, 0.0))
-            hx = np.cos(phi) * sin_t
-            hy = np.sin(phi) * sin_t
-            hz = cos_t
-            faces64 = faces.astype(np.float64)
-            for f in range(6):
-                dirs, _, _ = np_face_dirs(f, size)
-                up = np.where(
-                    np.abs(dirs[..., 2:3]) < 0.999,
-                    np.array([0.0, 0.0, 1.0]),
-                    np.array([1.0, 0.0, 0.0]),
-                )
-                tangent = np.cross(up, dirs)
-                tangent /= np.maximum(np.linalg.norm(tangent, axis=-1, keepdims=True), 1e-12)
-                bitangent = np.cross(dirs, tangent)
-                # (size, size, samples, 3)
-                h_vec = (
-                    tangent[:, :, None, :] * hx[None, None, :, None]
-                    + bitangent[:, :, None, :] * hy[None, None, :, None]
-                    + dirs[:, :, None, :] * hz[None, None, :, None]
-                )
-                h_vec /= np.maximum(np.linalg.norm(h_vec, axis=-1, keepdims=True), 1e-12)
-                ndh = np.sum(dirs[:, :, None, :] * h_vec, axis=-1, keepdims=True)
-                l_vec = 2.0 * ndh * h_vec - dirs[:, :, None, :]
-                ndl = np.maximum(np.sum(dirs[:, :, None, :] * l_vec, axis=-1), 0.0)
-                c = np_sample_cubemap(faces64, l_vec)
-                w_tot = ndl.sum(axis=-1, keepdims=True)
-                acc = (c * ndl[..., None]).sum(axis=-2)
-                out[f] = np.where(w_tot > 0.0, acc / np.maximum(w_tot, 1e-12), 0.0)
-        mips.append(out.astype(np.float32))
-    return mips
-
-
 def np_prefilter_boundary_mask(cm_size: int, base_size: int, mip_count: int, samples: int, eps: float = 1e-4) -> list[np.ndarray]:
     """Return per-mip (6, size, size) bool mask of pixels with any GGX ray within `eps` of a cube seam or texel edge."""
     si = np.arange(samples, dtype=np.uint32)
@@ -837,130 +787,148 @@ def compare_ibl_and_formats(cli_bin: pathlib.Path, ref_dir: pathlib.Path, work_d
 
     # 3. IBL differential oracle across const_white, hdr_sun_rle, and extreme_hdr_6500.
     dirs_path = work_dir / "eval_dirs.bin"
-    dirs_path.write_bytes(struct.pack("<I", len(EVAL_DIRS)) + EVAL_DIRS.astype("<f4").tobytes())
-    ibl_cases = [
-        ("const_white.hdr", 8, 8, 3, 16, True, MAX_ABS_SH9, MAX_ABS_PREFILTER),
-        ("hdr_sun_rle.hdr", 15, 12, 4, 32, False, MAX_ABS_SH9, MAX_ABS_PREFILTER),
-        ("extreme_hdr_6500.hdr", 13, 12, 3, 16, False, MAX_ABS_SH9, MAX_ABS_PREFILTER),
-    ]
-    for hdr_name, face_size, base_size, mip_count, samples, is_const, sh_tol, pref_tol in ibl_cases:
-        stem = hdr_name.removesuffix(".hdr")
-        hdr_path = ref_dir / hdr_name
-        npy_path = ref_dir / f"{hdr_name}.npy"
-        if not hdr_path.is_file() or not npy_path.is_file():
-            record(f"ibl_{stem}", "ibl", False, detail=f"missing {hdr_name} or {hdr_name}.npy")
-            continue
-        with tempfile.NamedTemporaryFile(dir=work_dir, suffix=".hibl", delete=False) as tf:
-            out_bin = pathlib.Path(tf.name)
-        try:
-            proc = subprocess.run(
-                [str(cli_bin), "ibl", str(hdr_path), str(face_size), str(base_size), str(mip_count), str(samples), str(dirs_path), str(out_bin)],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            if proc.returncode != 0:
-                record(f"ibl_{stem}", "ibl", False, detail=f"rc={proc.returncode} {proc.stdout.strip()} {proc.stderr.strip()}".strip())
+    try:
+        dirs_path.write_bytes(struct.pack("<I", len(EVAL_DIRS)) + EVAL_DIRS.astype("<f4").tobytes())
+        ibl_cases = [
+            ("const_white.hdr", 8, 8, 3, 16, True, MAX_ABS_SH9, MAX_ABS_PREFILTER),
+            ("hdr_sun_rle.hdr", 15, 12, 4, 31, False, MAX_ABS_SH9, MAX_ABS_PREFILTER),
+            ("extreme_hdr_6500.hdr", 13, 12, 3, 16, False, MAX_ABS_SH9, MAX_ABS_PREFILTER),
+        ]
+        for hdr_name, face_size, base_size, mip_count, samples, is_const, sh_tol, pref_tol in ibl_cases:
+            stem = hdr_name.removesuffix(".hdr")
+            hdr_path = ref_dir / hdr_name
+            npy_path = ref_dir / f"{hdr_name}.npy"
+            if not hdr_path.is_file() or not npy_path.is_file():
+                record(f"ibl_{stem}", "ibl", False, detail=f"missing {hdr_name} or {hdr_name}.npy")
                 continue
-            got = parse_ibl_output(out_bin.read_bytes())
-            src_img = np.load(npy_path)
-            is_extreme = float(src_img.max()) > 5000.0
+            with tempfile.NamedTemporaryFile(dir=work_dir, suffix=".hibl", delete=False) as tf:
+                out_bin = pathlib.Path(tf.name)
+            try:
+                proc = subprocess.run(
+                    [str(cli_bin), "ibl", str(hdr_path), str(face_size), str(base_size), str(mip_count), str(samples), str(dirs_path), str(out_bin)],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if proc.returncode != 0:
+                    record(f"ibl_{stem}", "ibl", False, detail=f"rc={proc.returncode} {proc.stdout.strip()} {proc.stderr.strip()}".strip())
+                    continue
+                got = parse_ibl_output(out_bin.read_bytes())
+                src_img = np.load(npy_path)
+                src_peak = max(float(src_img.max()), 1.0)
+                is_extreme = float(src_img.max()) > 5000.0
 
-            ref_cm_f32 = np_equirect_to_cubemap_f32(src_img, face_size)
-            ref_cm_f64 = np_equirect_to_cubemap(src_img, face_size)
-            ref_sh = np_compute_sh9_irradiance(ref_cm_f64)
-            ref_eval = np_eval_sh9(ref_sh, EVAL_DIRS)
-            # Use f32-matched reference for nearest-neighbor prefilter so 1e-7 ray rounding
-            # across discontinuous sun texel boundaries does not mask real bugs or cause false failures.
-            # Feed Blood's decoded cubemap (or f32 ref cubemap) to isolate prefilter math from equirect 1-ULP diffs.
-            ref_mips = np_prefilter_specular_f32(ref_cm_f32, base_size, mip_count, samples)
-            ref_mips_on_got_cm = np_prefilter_specular_f32(got["cm_seq"], base_size, mip_count, samples)
+                ref_cm_f32 = np_equirect_to_cubemap_f32(src_img, face_size)
+                ref_cm_f64 = np_equirect_to_cubemap(src_img, face_size)
+                ref_sh = np_compute_sh9_irradiance(ref_cm_f64)
+                ref_eval = np_eval_sh9(ref_sh, EVAL_DIRS)
+                # Feed Blood's decoded cubemap to isolate prefilter math from equirect 1-ULP diffs.
+                ref_mips_on_got_cm = np_prefilter_specular_f32(got["cm_seq"], base_size, mip_count, samples)
 
-            # Equirect -> cubemap pixel-by-pixel (f32 precision; report f64 reference delta too)
-            eq_diff = np.abs(got["cm_seq"].astype(np.float64) - ref_cm_f32.astype(np.float64))
-            eq_abs = float(eq_diff.max())
-            eq_rel = float((eq_diff / np.maximum(np.abs(ref_cm_f32.astype(np.float64)), 1.0)).max())
-            eq_f64_abs = float(np.abs(got["cm_seq"].astype(np.float64) - ref_cm_f64.astype(np.float64)).max())
-            if is_const:
-                eq_ok = bool(np.isfinite(got["cm_seq"]).all() and eq_abs < MAX_ABS_EQUIRECT)
-            elif is_extreme:
-                eq_peak_rel = eq_abs / max(float(src_img.max()), 1.0)
-                eq_ok = bool(np.isfinite(got["cm_seq"]).all() and eq_rel < 5e-5 and eq_peak_rel < 1e-5)
-            else:
-                # For 120-nit sun, 1-ULP atan2/acos drift is ~6e-5 abs (~3e-6 rel).
-                eq_ok = bool(np.isfinite(got["cm_seq"]).all() and eq_rel < 1e-5 and eq_abs < 1e-4)
-            record(f"equirect_{stem}", "equirect", eq_ok, eq_abs, eq_rel, f"6x{face_size}x{face_size} f64_abs={eq_f64_abs:.2e}")
+                # Equirect -> cubemap pixel-by-pixel (f32 precision; report f64 reference delta too)
+                eq_diff = np.abs(got["cm_seq"].astype(np.float64) - ref_cm_f32.astype(np.float64))
+                eq_abs = float(eq_diff.max())
+                eq_rel = float((eq_diff / np.maximum(np.abs(ref_cm_f32.astype(np.float64)), 1.0)).max())
+                eq_f64_abs = float(np.abs(got["cm_seq"].astype(np.float64) - ref_cm_f64.astype(np.float64)).max())
+                if is_const:
+                    eq_ok = bool(np.isfinite(got["cm_seq"]).all() and eq_abs < MAX_ABS_EQUIRECT)
+                elif is_extreme:
+                    eq_peak_rel = eq_abs / src_peak
+                    eq_ok = bool(np.isfinite(got["cm_seq"]).all() and eq_rel < 5e-5 and eq_peak_rel < 1e-5)
+                else:
+                    # For 120-nit sun, 1-ULP atan2/acos drift is ~6e-5 abs (~3e-6 rel).
+                    eq_ok = bool(np.isfinite(got["cm_seq"]).all() and eq_rel < 1e-5 and eq_abs < 1e-4)
+                record(f"equirect_{stem}", "equirect", eq_ok, eq_abs, eq_rel, f"6x{face_size}x{face_size} f64_abs={eq_f64_abs:.2e}")
 
-            # Equirect par == seq bit-exact (uint32 bit equality catches -0.0 and NaN payloads)
-            eq_par_ok = bool(np.array_equal(got["cm_seq"].view(np.uint32), got["cm_par"].view(np.uint32)))
-            eq_par_diff = float(np.abs(got["cm_seq"].astype(np.float64) - got["cm_par"].astype(np.float64)).max())
-            record(f"equirect_par_eq_seq_{stem}", "par_eq_seq", eq_par_ok, eq_par_diff, 0.0, "bit-exact uint32")
+                # Equirect par == seq bit-exact (uint32 bit equality catches -0.0 and NaN payloads)
+                eq_par_ok = bool(np.array_equal(got["cm_seq"].view(np.uint32), got["cm_par"].view(np.uint32)))
+                eq_par_diff = float(np.abs(got["cm_seq"].astype(np.float64) - got["cm_par"].astype(np.float64)).max())
+                record(f"equirect_par_eq_seq_{stem}", "par_eq_seq", eq_par_ok, eq_par_diff, 0.0, "bit-exact uint32")
 
-            # SH9 coefficients (vs f64 reference)
-            sh_diff = np.abs(got["sh"].astype(np.float64) - ref_sh.astype(np.float64))
-            sh_abs = float(sh_diff.max())
-            sh_rel = float((sh_diff / np.maximum(np.abs(ref_sh.astype(np.float64)), 1.0)).max())
-            # Extreme HDR (6500+) accumulates ~10^3-scale float32 sums; enforce strict 1e-4 abs on standard HDR and 1e-4 rel on extreme.
-            sh_ok = bool(np.isfinite(got["sh"]).all() and (sh_abs < sh_tol if not is_extreme else sh_rel < 1e-4))
-            record(f"sh9_coeffs_{stem}", "sh9", sh_ok, sh_abs, sh_rel, "9x3 coeffs vs f64")
+                # SH9 coefficients (vs f64 reference)
+                sh_diff = np.abs(got["sh"].astype(np.float64) - ref_sh.astype(np.float64))
+                sh_abs = float(sh_diff.max())
+                sh_rel = float((sh_diff / np.maximum(np.abs(ref_sh.astype(np.float64)), 1.0)).max())
+                # Extreme HDR (6500+) accumulates ~10^3-scale float32 sums; enforce strict 1e-4 abs on standard HDR and 1e-4 rel on extreme.
+                sh_ok = bool(np.isfinite(got["sh"]).all() and (sh_abs < sh_tol if not is_extreme else sh_rel < 1e-4))
+                record(f"sh9_coeffs_{stem}", "sh9", sh_ok, sh_abs, sh_rel, "9x3 coeffs vs f64")
 
-            # eval_sh9 across test directions (vs f64 reference)
-            ev_diff = np.abs(got["eval"].astype(np.float64) - ref_eval.astype(np.float64))
-            ev_abs = float(ev_diff.max())
-            ev_rel = float((ev_diff / np.maximum(np.abs(ref_eval.astype(np.float64)), 1.0)).max())
-            ev_ok = bool(np.isfinite(got["eval"]).all() and (ev_abs < sh_tol if not is_extreme else ev_rel < 1e-4))
-            if is_const:
-                const_err = float(np.abs(got["eval"].astype(np.float64) - 1.0).max())
-                ev_ok = ev_ok and const_err <= CONST_SKY_TOL
-                record(f"eval_sh9_{stem}", "eval_sh9", ev_ok, ev_abs, ev_rel, f"const_sky_err={const_err:.2e}")
-            else:
-                record(f"eval_sh9_{stem}", "eval_sh9", ev_ok, ev_abs, ev_rel, f"{len(EVAL_DIRS)} dirs vs f64")
+                # eval_sh9 across test directions (vs f64 reference)
+                ev_diff = np.abs(got["eval"].astype(np.float64) - ref_eval.astype(np.float64))
+                ev_abs = float(ev_diff.max())
+                ev_rel = float((ev_diff / np.maximum(np.abs(ref_eval.astype(np.float64)), 1.0)).max())
+                ev_ok = bool(np.isfinite(got["eval"]).all() and (ev_abs < sh_tol if not is_extreme else ev_rel < 1e-4))
+                if is_const:
+                    const_err = float(np.abs(got["eval"].astype(np.float64) - 1.0).max())
+                    ev_ok = ev_ok and const_err <= CONST_SKY_TOL
+                    record(f"eval_sh9_{stem}", "eval_sh9", ev_ok, ev_abs, ev_rel, f"const_sky_err={const_err:.2e}")
+                else:
+                    record(f"eval_sh9_{stem}", "eval_sh9", ev_ok, ev_abs, ev_rel, f"{len(EVAL_DIRS)} dirs vs f64")
 
-            # Prefilter specular across all mip levels.
-            # Interior pixels (no ray within 1e-4 of a discontinuous nearest-neighbor cube seam/texel edge)
-            # must match strictly (< 1e-4 abs for standard HDR, < 1e-4 rel for extreme 6500-nit HDR).
-            boundary_masks = np_prefilter_boundary_mask(face_size, base_size, mip_count, samples)
-            pref_interior_abs = 0.0
-            pref_interior_rel = 0.0
-            pref_all_abs = 0.0
-            pref_seam_pixels = 0
-            pref_finite = True
-            pref_par_ok = True
-            pref_par_diff = 0.0
-            for m_idx, (ref_m, ref_m_cm, bmask) in enumerate(zip(ref_mips, ref_mips_on_got_cm, boundary_masks)):
-                gm = got["pref_seq"][m_idx]
-                gp = got["pref_par"][m_idx]
-                if gm.shape != ref_m.shape or gp.shape != ref_m.shape:
-                    pref_finite = False
-                    pref_par_ok = False
-                    break
-                pref_finite = pref_finite and bool(np.isfinite(gm).all())
-                md = np.abs(gm.astype(np.float64) - ref_m_cm.astype(np.float64))
-                mr = md / np.maximum(np.abs(ref_m_cm.astype(np.float64)), 1.0)
-                pref_all_abs = max(pref_all_abs, float(md.max()))
-                interior = ~bmask
-                if np.any(interior):
-                    pref_interior_abs = max(pref_interior_abs, float(md[interior].max()))
-                    pref_interior_rel = max(pref_interior_rel, float(mr[interior].max()))
-                seam_diff = (md >= pref_tol) & bmask[..., None] if not is_extreme else (mr >= 1e-4) & bmask[..., None]
-                pref_seam_pixels += int(np.any(seam_diff, axis=-1).sum())
-                pref_par_ok = pref_par_ok and bool(np.array_equal(gm.view(np.uint32), gp.view(np.uint32)))
-                pref_par_diff = max(pref_par_diff, float(np.abs(gm.astype(np.float64) - gp.astype(np.float64)).max()))
-            pref_ok = pref_finite and (pref_interior_abs < pref_tol if not is_extreme else pref_interior_rel < 1e-4)
-            record(
-                f"prefilter_{stem}",
-                "prefilter",
-                pref_ok,
-                pref_interior_abs,
-                pref_interior_rel,
-                f"{mip_count} mips x {samples} smp seam_px={pref_seam_pixels} all_abs={pref_all_abs:.2e}",
-            )
-            record(f"prefilter_par_eq_seq_{stem}", "par_eq_seq", pref_par_ok, pref_par_diff, 0.0, "bit-exact uint32")
-        except Exception as exc:
-            record(f"ibl_{stem}", "ibl", False, detail=str(exc))
-        finally:
-            out_bin.unlink(missing_ok=True)
-    dirs_path.unlink(missing_ok=True)
+                # Prefilter specular across all mip levels.
+                # Constant sky has zero discontinuities, so every single pixel must pass strictly with NO seam masking.
+                # Non-constant HDR masks only rays within 1e-4 of a cube seam/texel edge, asserts every mip has
+                # non-empty interior coverage, and bounds masked seam error to <= 1% of scene peak radiance.
+                boundary_masks = (
+                    [np.zeros(rm.shape[:3], dtype=bool) for rm in ref_mips_on_got_cm]
+                    if is_const
+                    else np_prefilter_boundary_mask(face_size, base_size, mip_count, samples)
+                )
+                pref_interior_abs = 0.0
+                pref_interior_rel = 0.0
+                pref_all_abs = 0.0
+                pref_seam_pixels = 0
+                pref_seam_bound_ok = True
+                pref_nonempty_interior = True
+                pref_finite = True
+                pref_par_ok = True
+                pref_par_diff = 0.0
+                for m_idx, (ref_m_cm, bmask) in enumerate(zip(ref_mips_on_got_cm, boundary_masks)):
+                    gm = got["pref_seq"][m_idx]
+                    gp = got["pref_par"][m_idx]
+                    if gm.shape != ref_m_cm.shape or gp.shape != ref_m_cm.shape:
+                        pref_finite = False
+                        pref_par_ok = False
+                        break
+                    pref_finite = pref_finite and bool(np.isfinite(gm).all())
+                    md = np.abs(gm.astype(np.float64) - ref_m_cm.astype(np.float64))
+                    mr = md / np.maximum(np.abs(ref_m_cm.astype(np.float64)), 1.0)
+                    pref_all_abs = max(pref_all_abs, float(md.max()))
+                    interior = ~bmask
+                    if not np.any(interior):
+                        pref_nonempty_interior = False
+                    else:
+                        pref_interior_abs = max(pref_interior_abs, float(md[interior].max()))
+                        pref_interior_rel = max(pref_interior_rel, float(mr[interior].max()))
+                    if np.any(bmask):
+                        seam_max = float(md[bmask].max())
+                        if seam_max > src_peak * 0.01:
+                            pref_seam_bound_ok = False
+                    seam_diff = (md >= pref_tol) & bmask[..., None] if not is_extreme else (mr >= 1e-4) & bmask[..., None]
+                    pref_seam_pixels += int(np.any(seam_diff, axis=-1).sum())
+                    pref_par_ok = pref_par_ok and bool(np.array_equal(gm.view(np.uint32), gp.view(np.uint32)))
+                    pref_par_diff = max(pref_par_diff, float(np.abs(gm.astype(np.float64) - gp.astype(np.float64)).max()))
+                pref_ok = (
+                    pref_finite
+                    and pref_nonempty_interior
+                    and pref_seam_bound_ok
+                    and (pref_interior_abs < pref_tol if not is_extreme else pref_interior_rel < 1e-4)
+                )
+                record(
+                    f"prefilter_{stem}",
+                    "prefilter",
+                    pref_ok,
+                    pref_interior_abs,
+                    pref_interior_rel,
+                    f"{mip_count} mips x {samples} smp seam_px={pref_seam_pixels} all_abs={pref_all_abs:.2e} nonempty={pref_nonempty_interior} seam_ok={pref_seam_bound_ok}",
+                )
+                record(f"prefilter_par_eq_seq_{stem}", "par_eq_seq", pref_par_ok, pref_par_diff, 0.0, "bit-exact uint32")
+            except Exception as exc:
+                record(f"ibl_{stem}", "ibl", False, detail=str(exc))
+            finally:
+                out_bin.unlink(missing_ok=True)
+    finally:
+        dirs_path.unlink(missing_ok=True)
 
     total = len(results)
     passed = total - fails

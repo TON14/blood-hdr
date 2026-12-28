@@ -6,7 +6,7 @@ pub fn hdr_decode_bench(input: [u8]) -> i32 {
     if img.pixels.len() == 0 {
         return -2
     }
-    (std.f32.to_bits(img.pixels[0]) ^ img.w ^ img.h).to_i32()
+    ((std.f32.to_bits(img.pixels[0]) ^ img.w ^ img.h) & 0x7FFFFFFFu32).to_i32()
 }
 
 @export("hdr_par_probe")
