@@ -103,6 +103,7 @@ jobs:
           blood test
           blood test --release
           blood test --release --guard
+          # --ubsan is intentionally omitted: per `blood guide testing`, it checks only C/Objective-C, and blood-hdr is pure Blood (caps: [], zero FFI).
           blood test --release --asan
           blood test --release --tsan
 
