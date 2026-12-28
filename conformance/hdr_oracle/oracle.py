@@ -814,6 +814,23 @@ def compare_ibl_and_formats(cli_bin: pathlib.Path, ref_dir: pathlib.Path, work_d
                     record(f"ibl_{stem}", "ibl", False, detail=f"rc={proc.returncode} {proc.stdout.strip()} {proc.stderr.strip()}".strip())
                     continue
                 got = parse_ibl_output(out_bin.read_bytes())
+                if (
+                    got["face_size"] != face_size
+                    or got["base_size"] != base_size
+                    or got["mip_count"] != mip_count
+                    or got["samples"] != samples
+                    or got["eval"].shape[0] != len(EVAL_DIRS)
+                ):
+                    record(
+                        f"ibl_{stem}",
+                        "ibl",
+                        False,
+                        detail=(
+                            f"HIBL header mismatch: got=({got['face_size']},{got['base_size']},{got['mip_count']},{got['samples']},{got['eval'].shape[0]}) "
+                            f"want=({face_size},{base_size},{mip_count},{samples},{len(EVAL_DIRS)})"
+                        ),
+                    )
+                    continue
                 src_img = np.load(npy_path)
                 src_peak = max(float(src_img.max()), 1.0)
                 is_extreme = float(src_img.max()) > 5000.0
@@ -902,7 +919,7 @@ def compare_ibl_and_formats(cli_bin: pathlib.Path, ref_dir: pathlib.Path, work_d
                         pref_interior_rel = max(pref_interior_rel, float(mr[interior].max()))
                     if np.any(bmask):
                         seam_max = float(md[bmask].max())
-                        if seam_max > src_peak * 0.01:
+                        if not (np.isfinite(seam_max) and seam_max <= src_peak * 0.01):
                             pref_seam_bound_ok = False
                     seam_diff = (md >= pref_tol) & bmask[..., None] if not is_extreme else (mr >= 1e-4) & bmask[..., None]
                     pref_seam_pixels += int(np.any(seam_diff, axis=-1).sum())

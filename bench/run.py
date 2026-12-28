@@ -402,7 +402,9 @@ def fetch_and_build_stb(work_dir: pathlib.Path, stb_header: pathlib.Path | None)
     if not cc:
         return {"status": "skipped", "reason": "no C compiler found"}
     hdr_path = work_dir / "stb_image.h"
-    if stb_header is not None and stb_header.is_file():
+    if stb_header is not None:
+        if not stb_header.is_file():
+            return {"status": "failed", "reason": f"--stb-header not found: {stb_header}"}
         data = stb_header.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         if digest != STB_SHA256:
@@ -424,6 +426,26 @@ def fetch_and_build_stb(work_dir: pathlib.Path, stb_header: pathlib.Path | None)
     c_flags = [cc, "-O3", *(["-march=x86-64-v3"] if is_x86_64 else []), "-DNDEBUG", str(src), "-o", str(out_bin), "-lm"]
     subprocess.run(c_flags, check=True, capture_output=True, text=True, timeout=120)
     return out_bin
+
+
+_CARGO_OFFLINE_MARKERS = (
+    "could not resolve host",
+    "failed to resolve host",
+    "spurious network error",
+    "failed to download",
+    "failed to get",
+    "could not fetch",
+    "network is unreachable",
+    "connection refused",
+    "name or service not known",
+    "dns error",
+    "offline",
+)
+
+
+def classify_cargo_error(err_tail: str) -> str:
+    low = err_tail.lower()
+    return "skipped_offline" if any(k in low for k in _CARGO_OFFLINE_MARKERS) else "failed"
 
 
 def build_rust_rivals(work_dir: pathlib.Path) -> tuple[pathlib.Path | dict, pathlib.Path | dict]:
@@ -449,7 +471,7 @@ def build_rust_rivals(work_dir: pathlib.Path) -> tuple[pathlib.Path | dict, path
         proc = subprocess.run([cargo, "build", "--release"], cwd=crate_dir, env=env, capture_output=True, text=True, timeout=300)
         if proc.returncode != 0:
             err_tail = (proc.stderr or proc.stdout)[-400:].strip()
-            status = "skipped_offline" if any(k in err_tail.lower() for k in ("network", "resolve", "download", "could not fetch")) else "failed"
+            status = classify_cargo_error(err_tail)
             results.append({"status": status, "profile": label, "reason": err_tail})
         else:
             results.append(target_dir / "release" / "hdr_rust_bench")
@@ -499,9 +521,14 @@ def format_summary(report: dict) -> str:
             f"- `hdr_bench_probe.wasm` (`--opt 3`): **{w['probe']['raw_bytes']} B** raw, **{w['probe']['gzip9_bytes']} B** gzip-9, **{w['probe']['imports']}** imports (`hdr_decode_bench`, `hdr_par_probe`).",
         ]
     )
-    if w.get("v8_decode", {}).get("status") == "ok":
-        v8 = w["v8_decode"]
-        lines.append(f"- Warm Node.js/V8 WASM decode: **{v8['median_ns']} ns/iter** (p95 {v8['p95_ns']} ns), **{v8['input_mb_s']:.1f} MB/s** input (`par_probe_ret={v8['par_probe_ret']}`).")
+    v8 = w.get("v8_decode", {})
+    if v8.get("status") == "ok":
+        lines.append(
+            f"- Warm Node.js/V8 WASM decode: **{v8['median_ns']} ns/iter** (p95 {v8['p95_ns']} ns), **{v8['input_mb_s']:.1f} MB/s** input (`par_probe_ret={v8['par_probe_ret']}`)."
+        )
+    elif v8:
+        detail = v8.get("reason") or f"probe_ret={v8.get('probe_ret')}, par_probe_ret={v8.get('par_probe_ret')}"
+        lines.append(f"- Warm Node.js/V8 WASM decode: **{v8.get('status', 'unknown')}** ({detail}).")
     return "\n".join(lines) + "\n"
 
 
