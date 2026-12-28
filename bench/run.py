@@ -433,18 +433,21 @@ _CARGO_OFFLINE_MARKERS = (
     "failed to resolve host",
     "spurious network error",
     "failed to download",
-    "failed to get",
     "could not fetch",
     "network is unreachable",
     "connection refused",
     "name or service not known",
     "dns error",
-    "offline",
+    "--offline was specified",
+    "offline mode",
+    "net.offline",
 )
 
 
-def classify_cargo_error(err_tail: str) -> str:
-    low = err_tail.lower()
+def classify_cargo_error(err_text: str) -> str:
+    low = err_text.lower()
+    if "error[e" in low or "error: could not compile" in low:
+        return "failed"
     return "skipped_offline" if any(k in low for k in _CARGO_OFFLINE_MARKERS) else "failed"
 
 
@@ -470,8 +473,9 @@ def build_rust_rivals(work_dir: pathlib.Path) -> tuple[pathlib.Path | dict, path
         env["CARGO_TARGET_DIR"] = str(target_dir)
         proc = subprocess.run([cargo, "build", "--release"], cwd=crate_dir, env=env, capture_output=True, text=True, timeout=300)
         if proc.returncode != 0:
-            err_tail = (proc.stderr or proc.stdout)[-400:].strip()
-            status = classify_cargo_error(err_tail)
+            full_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+            err_tail = full_err[-400:].strip()
+            status = classify_cargo_error(full_err)
             results.append({"status": status, "profile": label, "reason": err_tail})
         else:
             results.append(target_dir / "release" / "hdr_rust_bench")

@@ -907,7 +907,7 @@ def compare_ibl_and_formats(cli_bin: pathlib.Path, ref_dir: pathlib.Path, work_d
                         pref_finite = False
                         pref_par_ok = False
                         break
-                    pref_finite = pref_finite and bool(np.isfinite(gm).all())
+                    pref_finite = pref_finite and bool(np.isfinite(gm).all() and np.isfinite(ref_m_cm).all())
                     md = np.abs(gm.astype(np.float64) - ref_m_cm.astype(np.float64))
                     mr = md / np.maximum(np.abs(ref_m_cm.astype(np.float64)), 1.0)
                     pref_all_abs = max(pref_all_abs, float(md.max()))
