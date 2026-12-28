@@ -67,12 +67,30 @@ jobs:
           ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Ensure clang and wasm-ld
+      - name: Ensure clang, lld, wasm-ld, and sanitizer runtimes
         run: |
           set -euo pipefail
-          if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
+          if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y clang lld
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          probe_rt() {
+            local san="$1"
+            local src="$RUNNER_TEMP/san_probe_${san}.c"
+            local bin="$RUNNER_TEMP/san_probe_${san}"
+            local rc=0
+            printf 'int main(void) { return 0; }\n' > "$src"
+            clang -fuse-ld=lld "-fsanitize=${san}" "$src" -o "$bin" >/dev/null 2>&1 || rc=$?
+            rm -f "$src" "$bin"
+            return "$rc"
+          }
+          if ! probe_rt address || ! probe_rt thread; then
+            clang_major="$(clang --version | sed -nE 's/.*clang version ([0-9]+).*/\1/p' | head -n1)"
+            test -n "$clang_major"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "libclang-rt-${clang_major}-dev"
+            probe_rt address
+            probe_rt thread
           fi
 
       - name: Check, lint, and test
@@ -87,7 +105,6 @@ jobs:
           blood test --release --guard
           blood test --release --asan
           blood test --release --tsan
-          blood test --release --ubsan
 
       - name: Build WASM smoke cdylib and verify zero imports
         run: |

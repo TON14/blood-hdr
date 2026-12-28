@@ -6,6 +6,7 @@ target/
 *.dylib
 *.a
 conformance-report.json
+benchmark-report.json
 __pycache__/
 *.pyc
 conformance/.cache/
