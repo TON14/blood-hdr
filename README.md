@@ -2,46 +2,77 @@
 
 [![CI](https://github.com/TON14/blood-hdr/actions/workflows/ci.yml/badge.svg)](https://github.com/TON14/blood-hdr/actions/workflows/ci.yml)
 [![Conformance](https://github.com/TON14/blood-hdr/actions/workflows/conformance.yml/badge.svg)](https://github.com/TON14/blood-hdr/actions/workflows/conformance.yml)
+[![Benchmarks](https://github.com/TON14/blood-hdr/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/TON14/blood-hdr/actions/workflows/benchmarks.yml)
 
-Pure-Blood, zero-FFI, zero-`unsafe` **Radiance `.hdr` (RGBE)** decoder/encoder and **IBL baking** library (`namespace hdr`, `caps: []`).
+Pure-Blood, zero-FFI, zero-`unsafe` **Radiance `.hdr` (RGBE)** decoder/encoder and **IBL baking** library (`namespace hdr`, `caps: []`, `0` WASM imports).
+
+## Blood Language Features Demonstrated
+
+- **Structured parallelism (`std.tasks.par_for_chunks_mut`)** — [`ibl.blood`](ibl.blood) provides `equirect_to_cubemap_par` and `prefilter_specular_par` (`needs { std.tasks.Tasks }`) across disjoint cubemap face scanlines with bit-exact `par == seq` output while keeping the library `caps: []` and `0`-import WASM compatible.
+- **Explicit overflow semantics (`@overflow(wrap)`)** — [`ibl.blood`](ibl.blood) implements `radical_inverse_vdc` cleanly with wrapping integer bit operations.
+- **Zero-allocation inner-loop guarantees (`@budget`)** — [`hdr_tests.blood`](hdr_tests.blood) enforces `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` on `eval_sh9`, `sample_equirect`, and `sample_cubemap` wrappers.
+- **Property-based testing (`pkg/verify`)** — [`hdr_tests.blood`](hdr_tests.blood) verifies bit-exact RGBE encode→decode round-trips, `eval_sh9` energy conservation, and `par == seq` parity (`test_deps: [Dep { name: "verify", source: .Blood }]`, `test_caps: [.Scheduler]`).
+- **Built-in benchmarking (`blood bench`)** — [`hdr_bench.blood`](hdr_bench.blood) measures RGBE decode/encode, `equirect_to_cubemap`, `compute_sh9_irradiance`, and `prefilter_specular`.
+- **Strict static discipline** — [`blood-lint.json`](blood-lint.json) (`{"lexicon": true}`) passes with `0` findings and `0` library dead definitions (`blood lint --dead`).
 
 ## Features
 
-- Radiance `.hdr` (`FORMAT=32-bit_rle_rgbe`) decoder & encoder:
-  - New-style adaptive per-channel RLE scanlines, old-style RLE, and flat uncompressed scanlines.
-  - All 4 `[+-]Y H [+-]X W` orientations and `EXPOSURE=` scaling.
-  - Overflow-free dimension and pixel-count limit guards (`Limits`).
-- Pure-Blood IBL baking (right-handed Y-up matching glTF 2.0 & `pkg/math`):
-  - `equirect_to_cubemap` (6 faces, bilinear equirect sampling).
-  - `compute_sh9_irradiance` & `eval_sh9` (order-2 Ramamoorthi-Hanrahan spherical harmonics).
-  - `prefilter_specular` (GGX importance-sampled cubemap mip chain).
+- Radiance `.hdr` (`FORMAT=32-bit_rle_rgbe`) decoder & encoder ([`rgbe.blood`](rgbe.blood)): new-style adaptive per-channel RLE, old-style RLE (incl. multi-byte runs), flat uncompressed scanlines, all 4 `[+-]Y H [+-]X W` orientations, `EXPOSURE=` scaling (accumulated in `f64`), sentinel-collision auto-RLE, and overflow-free `Limits` guards.
+- Pure-Blood IBL baking ([`ibl.blood`](ibl.blood), right-handed Y-up matching glTF 2.0 & `pkg/math`): `equirect_to_cubemap` / `_par`, `compute_sh9_irradiance` & `eval_sh9`, and GGX importance-sampled `prefilter_specular` / `_par`.
 
-## Verification
+## Verified Correctness
 
-- **CI (`.github/workflows/ci.yml`)**: `blood check`, `blood lint` (`{"lexicon": true}`), `blood test` (`4 / 4 PASS`), and a `wasm32-unknown-unknown --emit cdylib --release --opt z` smoke build (`conformance/wasm_smoke/`) verified to have **0 WASM imports** and export `hdr_smoke_probe` (`84919 B` / `82.9 KiB` raw, `44149 B` / `43.1 KiB` gzip-9).
-- **Conformance (`.github/workflows/conformance.yml`)**: Differential oracle against **Blender 5.1.2** (OpenImageIO) generated and checked from scratch on every run with pinned SHA256-verified toolchains (`conformance/pinned-commits.json`):
-  - `0.00e+00` bit-exact float32 parity across `const_white.hdr`, `hdr_sun_rle.hdr`, `hdr_sun_flat.hdr`, `blender_written.hdr`, and `tiny_4x1.hdr`, plus encode round-trip back into Blender (`blender_rt_sun`, `0.00e+00`).
+Differentially verified against **Blender 5.1.2 / OpenImageIO** and an independent **Python / NumPy** Radiance-spec & IBL oracle (`conformance/run.py`):
 
-### Why these checks exist
+| Suite | Result |
+|---|---|
+| Blender 5.1.2 / OpenImageIO (`const_white`, `hdr_sun_rle`, `hdr_sun_flat`, `blender_written`, `tiny_4x1`, round-trip `blender_rt_sun`) | **7 / 7, `0.00e+00` bit-exact float32** |
+| NumPy Radiance/IBL oracle (`4` orientations, old-style RLE `262`, extreme HDR `6500`, `par == seq` bit-exact `uint32`, SH9 & GGX prefilter across all mips with unmasked `const_white` and bounded `<= 1%` seam error) | **23 / 23 PASS** (`prefilter_const_white` `1.79e-07`, `prefilter_hdr_sun_rle` `7.63e-06`, `prefilter_extreme_hdr_6500` `1.83e-04` interior) |
+| **Total differential suite** | **30 / 30 PASS** (`0` fails, `0` skipped, `0` false accepts) |
+| `blood check`, `blood lint`, `blood lint --dead`, `blood test` & `--release` | **0 errors, 0 findings, 0 lib dead defs, 8 / 8 PASS** |
+| WASM smoke `cdylib` (`wasm32-unknown-unknown --release --opt z`) | **0 imports, 84,689 B raw / 44,021 B gzip (`-9`)** |
 
-- Unit tests catch internal regressions quickly, while the Blender/OpenImageIO differential oracle validates wire-format interoperability against an independent production decoder/encoder (including a Blender-written `.hdr` and a round-trip back into Blender).
-- The WASM smoke build enforces that the library stays pure-Blood and host-free (`0` imports) when embedded in sandboxed or browser targets.
+## Verified Performance
 
-### Local reproduction
+Warm in-process benchmark (`bench/run.py`, schema `blood-bench-v1`, `1024×512` `435,004` B RLE `.hdr` → `6.00 MiB` linear RGB `f32`, fair zero-copy Rust & C harnesses) on 16-core Linux `x86_64` (`AMD Ryzen 7 8840HS`, Blood `0.0.25`):
 
-Requires `blood` (`0.0.25`), `blender` (`5.1.2`), Python 3 with `numpy`, and `clang`.
+### RGBE Decode (vs C `stb_image.h` & pure-Rust `image 0.25.6`)
+
+| Target | Median (ns/iter) | Input (MB/s) | Peak RSS (KiB) | Parity vs Blood | Ratio vs Blood |
+|---|---:|---:|---:|---|---:|
+| C `stb_image.h` (`-O3`, `-march=x86-64-v3`) | 927,095 | 447.5 | 8,508 | `numeric_midpoint_0.5` (`max_abs=0.25`) | 2.21× faster |
+| Rust `image 0.25.6` (`--release`) | 1,075,795 | 385.6 | 8,672 | exact (`7ddaf30a9b2bb801`) | 1.90× faster |
+| Rust `image 0.25.6` (`-C overflow-checks=yes`) | 1,093,010 | 379.6 | 8,688 | exact (`7ddaf30a9b2bb801`) | 1.87× faster |
+| **Blood `hdr` `--release`** | **2,044,291** | **202.9** | 20,676 | reference (`7ddaf30a9b2bb801`) | 1.00× |
+| **Blood `hdr` WASM (Node/V8, `--opt 3`, `0` imports)** | 2,833,891 | 146.4 | 64,132 | `probe=1023411712`, `par_probe=2` | 0.72× |
+
+*(Note: After removing an unfair extra `Vec<f32>` copy in the initial Rust harness, Blood's current two-pass bounds-checked `decode_scanline` trails Rust `image` by `1.90×` and C `stb_image.h` by `2.21×` — an honest future optimization target.)*
+
+### Structured-Parallel IBL Thread Scaling (`std.tasks.PoolTasks`, all bit-exact `hash=exact`)
+
+| Workload | 1T | 2T | 4T | 8T | Speedup (8T / 1T) |
+|---|---:|---:|---:|---:|---:|
+| `equirect_to_cubemap_par` (`face_size=256`, 4.72 MB) | 29.18 ms (154.2 MB/s) | 15.90 ms (283.1 MB/s) | 9.16 ms (491.3 MB/s) | **5.56 ms (809.3 MB/s)** | **5.25×** |
+| `prefilter_specular_par` (`cm=128, base=64, 4 mips, 64 spp`) | 43.50 ms (8.6 MB/s) | 30.62 ms (12.2 MB/s) | 12.84 ms (29.1 MB/s) | **8.84 ms (42.2 MB/s)** | **4.92×** |
+
+WASM bench probe (`--opt 3`, incl. `*_par`): `202,471 B` raw / `83,183 B` gzip (`-9`), `0` imports.
+
+## Reproduce Locally
 
 ```sh
-blood check && blood lint && blood test
-python3 conformance/run.py --report conformance-report.json
+blood check && blood lint && blood test && blood test --release
+blood bench --samples 10
+python3 conformance/run.py
+python3 bench/run.py
 ```
 
-Pass `--blender /path/to/blender` (or set `BLENDER`) to select a specific Blender binary, or `--ref-dir /path/to/ref` to compare against pre-generated `.hdr`/`.npy` references.
+Workflows: [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/conformance.yml`](.github/workflows/conformance.yml), [`.github/workflows/benchmarks.yml`](.github/workflows/benchmarks.yml).
 
-### Scope and limitations
+## Scope & Limitations
 
-- The differential oracle covers a synthetic 5-file `.hdr` corpus and one RLE encode round-trip back into Blender OpenImageIO; it does not yet include a real-world camera/HDRI photo corpus.
-- Negative/malformed header rejection (bad magic, missing `FORMAT=`, `EXPOSURE=` overflow/underflow, huge dimension bombs), old-style multi-byte RLE, orientation flips, and IBL baking math (`equirect_to_cubemap`, `compute_sh9_irradiance`, `eval_sh9`, `prefilter_specular`) are verified in `hdr_tests.blood` rather than against an external rendering oracle such as Cycles.
+- Blender 5.1.2 / OpenImageIO leaves `-Y -X`, `+Y +X`, and `+Y -X` scanlines unflipped and rejects old-style multi-byte RLE, so those orientations and legacy RLE are verified against the independent NumPy Radiance-spec oracle rather than Blender.
+- `bench/run.py` fails closed on Cargo rival build errors instead of guessing offline status from stderr text.
+- Real-world HDRI photo corpus benchmarking and single-pass `decode_scanline` optimization are deferred.
 
 ## License
 
