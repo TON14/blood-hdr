@@ -195,7 +195,7 @@ priv fn decode_new_rle_planar(bytes: [u8], pos: u64, w: u64, mut row_buf: std.by
     row_buf.clear()
     let p = pos
     let err_msg: str = ""
-    let _ = row_buf.write_spare(w * 4) { mut sw =>
+    let written = row_buf.write_spare(w * 4) { mut sw =>
         for _ in 0..4 {
             let x: u64 = 0
             while x < w {
@@ -229,15 +229,22 @@ priv fn decode_new_rle_planar(bytes: [u8], pos: u64, w: u64, mut row_buf: std.by
         }
     }
     if err_msg.len() > 0 {
+        row_buf.clear()
         fail Error.new(err_msg)
+    }
+    if written != w * 4 {
+        row_buf.clear()
+        fail Error.new("HDR RLE scanline length mismatch")
     }
     p
 }
 
 priv fn decode_scanline(bytes: [u8], pos: u64, w: u64, mut row_buf: std.bytes.Bytes) -> (u64, bool) fails { Error } {
     if w < 8 || w > 0x7FFF {
-        row_buf.clear()
-        row_buf.resize(w * 4, 0)
+        if row_buf.len() != w * 4 {
+            row_buf.clear()
+            row_buf.resize(w * 4, 0)
+        }
         let next_p = decode_old_style(bytes, pos, w, mut row_buf.slice_mut(0, w * 4))?
         return (next_p, false)
     }
@@ -257,8 +264,10 @@ priv fn decode_scanline(bytes: [u8], pos: u64, w: u64, mut row_buf: std.bytes.By
         let next_p = decode_new_rle_planar(bytes, pos + 4, w, mut row_buf)?
         return (next_p, true)
     }
-    row_buf.clear()
-    row_buf.resize(w * 4, 0)
+    if row_buf.len() != w * 4 {
+        row_buf.clear()
+        row_buf.resize(w * 4, 0)
+    }
     let next_p = decode_old_style(bytes, pos, w, mut row_buf.slice_mut(0, w * 4))?
     (next_p, false)
 }

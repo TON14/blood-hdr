@@ -227,6 +227,128 @@ priv fn rgbe_canonical_roundtrip_holds(r: u8, g: u8, b: u8, e: u8, drop_lsb: boo
     }
 }
 
+priv fn rgbe_image_roundtrip_holds(mut t: std.Tape, perturb_pixel0: bool) -> bool {
+    let w = (t.uint_span(1, 20)).to_u32()
+    let h = (t.uint_span(1, 6)).to_u32()
+    let use_rle = t.uint_span(0, 1) == 1
+    let img = match (try { Image.new(w, h)? }) {
+        .Ok(v) => v,
+        .Err(e) => { t.show("Image.new", e.message); return false },
+    }
+    for i in 0..img.pixels.len() {
+        let raw = t.uint_span(0, 5000).to_f32() * 0.05
+        img.pixels[i] = raw
+    }
+    let enc1 = match (try { encode(img, use_rle)? }) {
+        .Ok(v) => v,
+        .Err(e) => { t.show("encode1", e.message); return false },
+    }
+    let dec1 = match (try { decode(enc1.view_of(), Limits.default())? }) {
+        .Ok(v) => v,
+        .Err(e) => { t.show("decode1", e.message); return false },
+    }
+    if perturb_pixel0 {
+        dec1.pixels[0] = dec1.pixels[0] + 1.0
+    }
+    let enc2 = match (try { encode(dec1, use_rle)? }) {
+        .Ok(v) => v,
+        .Err(e) => { t.show("encode2", e.message); return false },
+    }
+    if enc1.len() != enc2.len() { return false }
+    for i in 0..enc1.len() {
+        if enc1[i] != enc2[i] { return false }
+    }
+    true
+}
+
+priv fn make_planar_rle_hdr(exposure_line: str, res_line: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n${exposure_line}\n${res_line}\n")
+    // New-style adaptive RLE header for width 8: [2, 2, 0, 8].
+    let hdr_rle: [u8; 4] = [2, 2, 0, 8]
+    out.push_bytes(hdr_rle)
+    // Planar literals (8 bytes per channel): e=136 -> scale 1.0, e=0 on x=7 -> 0.0.
+    let r_lit: [u8; 9] = [8, 128, 64, 32, 16, 8, 4, 2, 255]
+    let g_lit: [u8; 9] = [8, 10, 20, 30, 40, 50, 60, 70, 80]
+    let b_lit: [u8; 9] = [8, 1, 2, 3, 4, 5, 6, 7, 8]
+    let e_run: [u8; 4] = [135, 136, 1, 0] // run of 7 x 136 + literal 1 x 0
+    out.push_bytes(r_lit)
+    out.push_bytes(g_lit)
+    out.push_bytes(b_lit)
+    out.push_bytes(e_run)
+    out.into_vec()
+}
+
+priv fn assert_decode_err_eq(bytes: [u8], expected: str) {
+    let res = try { decode(bytes, Limits.default())? }
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == expected,
+    }
+}
+
+test "planar RLE decode covers all flip_x/exposure branches and error paths" {
+    // 1. !flip_x && unit_exp
+    let b00 = make_planar_rle_hdr("", "-Y 1 +X 8")
+    let d00 = decode(b00.view_of(), Limits.default())?
+    assert d00.pixels[0] == 128.0 && d00.pixels[1] == 10.0 && d00.pixels[2] == 1.0
+    assert d00.pixels[3] == 64.0 && d00.pixels[4] == 20.0 && d00.pixels[5] == 2.0
+    assert d00.pixels[21] == 0.0 && d00.pixels[22] == 0.0 && d00.pixels[23] == 0.0
+
+    // 2. !flip_x && !unit_exp (EXPOSURE=2.0 -> inv_exp=0.5)
+    let b01 = make_planar_rle_hdr("EXPOSURE=2.0\n", "-Y 1 +X 8")
+    let d01 = decode(b01.view_of(), Limits.default())?
+    assert d01.pixels[0] == 64.0 && d01.pixels[1] == 5.0 && d01.pixels[2] == 0.5
+    assert d01.pixels[3] == 32.0 && d01.pixels[4] == 10.0 && d01.pixels[5] == 1.0
+    assert d01.pixels[21] == 0.0 && d01.pixels[22] == 0.0 && d01.pixels[23] == 0.0
+
+    // 3. flip_x && unit_exp
+    let b10 = make_planar_rle_hdr("", "-Y 1 -X 8")
+    let d10 = decode(b10.view_of(), Limits.default())?
+    assert d10.pixels[0] == 0.0 && d10.pixels[1] == 0.0 && d10.pixels[2] == 0.0
+    assert d10.pixels[18] == 64.0 && d10.pixels[19] == 20.0 && d10.pixels[20] == 2.0
+    assert d10.pixels[21] == 128.0 && d10.pixels[22] == 10.0 && d10.pixels[23] == 1.0
+
+    // 4. flip_x && !unit_exp (EXPOSURE=2.0 -> inv_exp=0.5)
+    let b11 = make_planar_rle_hdr("EXPOSURE=2.0\n", "-Y 1 -X 8")
+    let d11 = decode(b11.view_of(), Limits.default())?
+    assert d11.pixels[0] == 0.0 && d11.pixels[1] == 0.0 && d11.pixels[2] == 0.0
+    assert d11.pixels[18] == 32.0 && d11.pixels[19] == 10.0 && d11.pixels[20] == 1.0
+    assert d11.pixels[21] == 64.0 && d11.pixels[22] == 5.0 && d11.pixels[23] == 0.5
+
+    // Error paths on w = 8 new-style RLE scanlines.
+    let prefix = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n"
+    let e_trunc = std.bytes.of_str(prefix)
+    let rle_w8: [u8; 4] = [2, 2, 0, 8]
+    e_trunc.push_bytes(rle_w8)
+    assert_decode_err_eq(e_trunc.view_of(), "HDR RLE scanline truncated")
+
+    let e_zero = std.bytes.of_str(prefix)
+    let z_tail: [u8; 5] = [2, 2, 0, 8, 0]
+    e_zero.push_bytes(z_tail)
+    assert_decode_err_eq(e_zero.view_of(), "HDR RLE literal exceeds scanline bounds")
+
+    let e_run_ovf = std.bytes.of_str(prefix)
+    let ro_tail: [u8; 6] = [2, 2, 0, 8, 137, 5]
+    e_run_ovf.push_bytes(ro_tail)
+    assert_decode_err_eq(e_run_ovf.view_of(), "HDR RLE run exceeds scanline bounds")
+
+    let e_run_trunc = std.bytes.of_str(prefix)
+    let rt_tail: [u8; 5] = [2, 2, 0, 8, 130]
+    e_run_trunc.push_bytes(rt_tail)
+    assert_decode_err_eq(e_run_trunc.view_of(), "HDR RLE run exceeds scanline bounds")
+
+    let e_lit_ovf = std.bytes.of_str(prefix)
+    let lo_tail: [u8; 7] = [2, 2, 0, 8, 4, 1, 2]
+    e_lit_ovf.push_bytes(lo_tail)
+    assert_decode_err_eq(e_lit_ovf.view_of(), "HDR RLE literal exceeds scanline bounds")
+
+    let e_wmismatch = std.bytes.of_str(prefix)
+    let wm_tail: [u8; 4] = [2, 2, 0, 9]
+    e_wmismatch.push_bytes(wm_tail)
+    assert_decode_err_eq(e_wmismatch.view_of(), "HDR RLE scanline width mismatch")
+}
+
 test "verify property: bit-exact RGBE round-trip for canonical RGBE tuples and encoded bytes" {
     verify.property(seed: 101, trials: 400) { mut t =>
         let r = t.uint_span(0, 255).to_u8()
@@ -237,34 +359,7 @@ test "verify property: bit-exact RGBE round-trip for canonical RGBE tuples and e
     }
     // Full image encode -> decode -> re-encode is byte-for-byte identical.
     verify.property(seed: 202, trials: 40) { mut t =>
-        let w = (t.uint_span(1, 20)).to_u32()
-        let h = (t.uint_span(1, 6)).to_u32()
-        let use_rle = t.uint_span(0, 1) == 1
-        let img = match (try { Image.new(w, h)? }) {
-            .Ok(v) => v,
-            .Err(e) => { t.show("Image.new", e.message); return false },
-        }
-        for i in 0..img.pixels.len() {
-            let raw = t.uint_span(0, 5000).to_f32() * 0.05
-            img.pixels[i] = raw
-        }
-        let enc1 = match (try { encode(img, use_rle)? }) {
-            .Ok(v) => v,
-            .Err(e) => { t.show("encode1", e.message); return false },
-        }
-        let dec1 = match (try { decode(enc1.view_of(), Limits.default())? }) {
-            .Ok(v) => v,
-            .Err(e) => { t.show("decode1", e.message); return false },
-        }
-        let enc2 = match (try { encode(dec1, use_rle)? }) {
-            .Ok(v) => v,
-            .Err(e) => { t.show("encode2", e.message); return false },
-        }
-        if enc1.len() != enc2.len() { return false }
-        for i in 0..enc1.len() {
-            if enc1[i] != enc2[i] { return false }
-        }
-        true
+        rgbe_image_roundtrip_holds(mut t, false)
     }
 }
 
@@ -279,36 +374,7 @@ test "verify breaks: RGBE round-trip properties catch deliberate mutants" {
     verify.breaks("rgbe_drop_mantissa_lsb", mutant_lsb, .{}).assert_caught()
 
     let mutant_rt = verify.check(seed: 202, trials: 40) { mut t =>
-        let w = (t.uint_span(1, 20)).to_u32()
-        let h = (t.uint_span(1, 6)).to_u32()
-        let use_rle = t.uint_span(0, 1) == 1
-        let img = match (try { Image.new(w, h)? }) {
-            .Ok(v) => v,
-            .Err(e) => { t.show("Image.new", e.message); return false },
-        }
-        for i in 0..img.pixels.len() {
-            let raw = t.uint_span(0, 5000).to_f32() * 0.05
-            img.pixels[i] = raw
-        }
-        let enc1 = match (try { encode(img, use_rle)? }) {
-            .Ok(v) => v,
-            .Err(e) => { t.show("encode1", e.message); return false },
-        }
-        let dec1 = match (try { decode(enc1.view_of(), Limits.default())? }) {
-            .Ok(v) => v,
-            .Err(e) => { t.show("decode1", e.message); return false },
-        }
-        // Mutant: perturb one decoded pixel before re-encoding.
-        dec1.pixels[0] = dec1.pixels[0] + 1.0
-        let enc2 = match (try { encode(dec1, use_rle)? }) {
-            .Ok(v) => v,
-            .Err(e) => { t.show("encode2", e.message); return false },
-        }
-        if enc1.len() != enc2.len() { return false }
-        for i in 0..enc1.len() {
-            if enc1[i] != enc2[i] { return false }
-        }
-        true
+        rgbe_image_roundtrip_holds(mut t, true)
     }
     verify.breaks("rgbe_roundtrip_pixel_perturb", mutant_rt, .{}).assert_caught()
 }
