@@ -1,0 +1,10 @@
+Package {
+    name: "hdr_bench_harness"
+    version: "0.1.0"
+    entry: "hdr_bench_harness.main"
+    deps: [
+        Dep { name: "hdr" }
+        Dep { name: "math", source: .Blood }
+    ]
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+}

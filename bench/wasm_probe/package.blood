@@ -1,0 +1,13 @@
+Package {
+    name: "hdr_wasm_bench"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "hdr" }
+        Dep { name: "math", source: .Blood }
+    ]
+    caps: [.Scheduler]
+    ffi: Ffi {
+        symbols: ["hdr_decode_bench", "hdr_par_probe"]
+        common: Link { ld_flags: ["--export-memory"] }
+    }
+}

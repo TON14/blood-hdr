@@ -19,6 +19,7 @@ priv fn valid_cubemap(cm: Cubemap) -> bool {
     true
 }
 
+@inline
 priv fn face_dir(face: u64, u: f32, v: f32) -> math.Vec3 {
     // u, v in [-1, 1], face order: +X, -X, +Y, -Y, +Z, -Z
     let d = match face {
@@ -32,6 +33,7 @@ priv fn face_dir(face: u64, u: f32, v: f32) -> math.Vec3 {
     d.normalize_or_zero()
 }
 
+@inline
 pub fn sample_equirect(img: Image, dir_in: math.Vec3) -> [f32; 3] {
     if !valid_image(img) || !dir_in.is_finite() {
         return [0.0, 0.0, 0.0]
@@ -68,32 +70,59 @@ pub fn sample_equirect(img: Image, dir_in: math.Vec3) -> [f32; 3] {
     ]
 }
 
+@inline
+priv fn fill_equirect_row(img: Image, f: u64, fs: u64, inv: f32, y: u64, mut row: [f32]) {
+    let v = (y.to_f32() + 0.5) * inv - 1.0
+    for x in 0..fs {
+        let u = (x.to_f32() + 0.5) * inv - 1.0
+        let c = sample_equirect(img, face_dir(f, u, v))
+        let pi = x * 3
+        row[pi] = c[0]
+        row[pi + 1] = c[1]
+        row[pi + 2] = c[2]
+    }
+}
+
 pub fn equirect_to_cubemap(img: Image, face_size: u32) -> Cubemap fails { Error } {
     if face_size == 0 || face_size > MAX_CUBEMAP_SIZE || !valid_image(img) {
         fail Error.new("invalid cubemap face_size or source image")
     }
     let fs = face_size.to_u64()
+    let row_len = fs * 3
     let faces: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(6)
     let inv = 2.0 / face_size.to_f32()
     for f in 0..6 {
-        let data = Vec.filled<f32>(fs * fs * 3, 0.0)
+        let data = Vec.filled<f32>(fs * row_len, 0.0)
         for y in 0..fs {
-            let v = (y.to_f32() + 0.5) * inv - 1.0
-            let row = y * fs * 3
-            for x in 0..fs {
-                let u = (x.to_f32() + 0.5) * inv - 1.0
-                let c = sample_equirect(img, face_dir(f, u, v))
-                let pi = row + x * 3
-                data[pi] = c[0]
-                data[pi + 1] = c[1]
-                data[pi + 2] = c[2]
-            }
+            let off = y * row_len
+            fill_equirect_row(img, f, fs, inv, y, mut data[off..off + row_len])
         }
         faces.push(move data)
     }
     Cubemap { face_size, faces }
 }
 
+/// Parallel equirectangular-to-cubemap projection across disjoint face scanlines.
+/// Bit-exact with `equirect_to_cubemap` because every scanline executes identical math.
+pub fn equirect_to_cubemap_par(img: Image, face_size: u32) -> Cubemap needs { std.tasks.Tasks } fails { Error } {
+    if face_size == 0 || face_size > MAX_CUBEMAP_SIZE || !valid_image(img) {
+        fail Error.new("invalid cubemap face_size or source image")
+    }
+    let fs = face_size.to_u64()
+    let row_len = fs * 3
+    let faces: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(6)
+    let inv = 2.0 / face_size.to_f32()
+    for f in 0..6 {
+        let data = Vec.filled<f32>(fs * row_len, 0.0)
+        std.tasks.par_for_chunks_mut(mut data.view_of_mut(), row_len, |y, mut row| {
+            fill_equirect_row(img, f, fs, inv, y, mut row)
+        })
+        faces.push(move data)
+    }
+    Cubemap { face_size, faces }
+}
+
+@inline
 pub fn sample_cubemap(cm: Cubemap, dir_in: math.Vec3) -> [f32; 3] {
     if !valid_cubemap(cm) || !dir_in.is_finite() {
         return [0.0, 0.0, 0.0]
@@ -135,7 +164,16 @@ pub fn compute_sh9_irradiance(cm: Cubemap) -> Sh9 {
     if !valid_cubemap(cm) {
         return Sh9 { coeffs }
     }
-    let acc: [[f32; 3]; 9] = [[0.0f32; 3]; 9]
+    let zero4 = std.simd.f32x4.splat(0.0)
+    let a0 = zero4
+    let a1 = zero4
+    let a2 = zero4
+    let a3 = zero4
+    let a4 = zero4
+    let a5 = zero4
+    let a6 = zero4
+    let a7 = zero4
+    let a8 = zero4
     let fs = cm.face_size.to_u64()
     let inv = 2.0 / cm.face_size.to_f32()
     let w_sum: f32 = 0.0
@@ -152,30 +190,32 @@ pub fn compute_sh9_irradiance(cm: Cubemap) -> Sh9 {
                 let dw = 1.0 / (tmp * std.f32.sqrt(tmp))
                 w_sum = w_sum + dw
                 let pi = row + x * 3
-                let r = fdata[pi] * dw
-                let g = fdata[pi + 1] * dw
-                let b = fdata[pi + 2] * dw
-                let basis: [f32; 9] = [
-                    0.282095,
-                    0.488603 * d.y,
-                    0.488603 * d.z,
-                    0.488603 * d.x,
-                    1.092548 * d.x * d.y,
-                    1.092548 * d.y * d.z,
-                    0.315392 * (3.0 * d.z * d.z - 1.0),
-                    1.092548 * d.x * d.z,
-                    0.546274 * (d.x * d.x - d.y * d.y),
-                ]
-                for k in 0..9 {
-                    acc[k][0] = acc[k][0] + r * basis[k]
-                    acc[k][1] = acc[k][1] + g * basis[k]
-                    acc[k][2] = acc[k][2] + b * basis[k]
-                }
+                let rgb = std.simd.f32x4.from_array([fdata[pi] * dw, fdata[pi + 1] * dw, fdata[pi + 2] * dw, 0.0])
+                a0 = std.simd.f32x4.add(a0, std.simd.f32x4.mul(rgb, std.simd.f32x4.splat(0.282095)))
+                a1 = std.simd.f32x4.add(a1, std.simd.f32x4.mul(rgb, std.simd.f32x4.splat(0.488603 * d.y)))
+                a2 = std.simd.f32x4.add(a2, std.simd.f32x4.mul(rgb, std.simd.f32x4.splat(0.488603 * d.z)))
+                a3 = std.simd.f32x4.add(a3, std.simd.f32x4.mul(rgb, std.simd.f32x4.splat(0.488603 * d.x)))
+                a4 = std.simd.f32x4.add(a4, std.simd.f32x4.mul(rgb, std.simd.f32x4.splat(1.092548 * d.x * d.y)))
+                a5 = std.simd.f32x4.add(a5, std.simd.f32x4.mul(rgb, std.simd.f32x4.splat(1.092548 * d.y * d.z)))
+                a6 = std.simd.f32x4.add(a6, std.simd.f32x4.mul(rgb, std.simd.f32x4.splat(0.315392 * (3.0 * d.z * d.z - 1.0))))
+                a7 = std.simd.f32x4.add(a7, std.simd.f32x4.mul(rgb, std.simd.f32x4.splat(1.092548 * d.x * d.z)))
+                a8 = std.simd.f32x4.add(a8, std.simd.f32x4.mul(rgb, std.simd.f32x4.splat(0.546274 * (d.x * d.x - d.y * d.y))))
             }
         }
     }
     let scale = (4.0 * std.f32.PI) / std.f32.max(w_sum, 1.0e-6)
     // Convolve with Lambert cosine kernel divided by PI (A0=1, A1=2/3, A2=1/4)
+    let acc_arr: [[f32; 4]; 9] = [
+        std.simd.f32x4.to_array(a0),
+        std.simd.f32x4.to_array(a1),
+        std.simd.f32x4.to_array(a2),
+        std.simd.f32x4.to_array(a3),
+        std.simd.f32x4.to_array(a4),
+        std.simd.f32x4.to_array(a5),
+        std.simd.f32x4.to_array(a6),
+        std.simd.f32x4.to_array(a7),
+        std.simd.f32x4.to_array(a8),
+    ]
     let conv: [f32; 9] = [
         0.282095,
         (2.0 / 3.0) * 0.488603,
@@ -189,9 +229,9 @@ pub fn compute_sh9_irradiance(cm: Cubemap) -> Sh9 {
     ]
     for k in 0..9 {
         let s = scale * conv[k]
-        coeffs[k][0] = acc[k][0] * s
-        coeffs[k][1] = acc[k][1] * s
-        coeffs[k][2] = acc[k][2] * s
+        coeffs[k][0] = acc_arr[k][0] * s
+        coeffs[k][1] = acc_arr[k][1] * s
+        coeffs[k][2] = acc_arr[k][2] * s
     }
     Sh9 { coeffs }
 }
@@ -220,6 +260,8 @@ pub fn eval_sh9(sh: Sh9, n_in: math.Vec3) -> [f32; 3] {
     [std.f32.max(r, 0.0), std.f32.max(g, 0.0), std.f32.max(b, 0.0)]
 }
 
+@overflow(wrap)
+@inline
 priv fn radical_inverse_vdc(bits_in: u32) -> f32 {
     let bits = bits_in
     bits = (bits << 16) | (bits >> 16)
@@ -230,6 +272,7 @@ priv fn radical_inverse_vdc(bits_in: u32) -> f32 {
     bits.to_f32() * 2.3283064365386963e-10
 }
 
+@inline
 priv fn importance_sample_ggx(xi_x: f32, xi_y: f32, n: math.Vec3, roughness: f32) -> math.Vec3 {
     let a = roughness * roughness
     let phi = 2.0 * std.f32.PI * xi_x
@@ -244,6 +287,41 @@ priv fn importance_sample_ggx(xi_x: f32, xi_y: f32, n: math.Vec3, roughness: f32
     tangent.scale(hx).add(bitangent.scale(hy)).add(n.scale(hz)).normalize_or_zero()
 }
 
+@inline
+priv fn fill_prefilter_row(cm: Cubemap, f: u64, fs: u64, inv: f32, rough: f32, samples: u32, y: u64, mut row: [f32]) {
+    let v = (y.to_f32() + 0.5) * inv - 1.0
+    for x in 0..fs {
+        let u = (x.to_f32() + 0.5) * inv - 1.0
+        let n = face_dir(f, u, v)
+        let pi = x * 3
+        if rough <= 0.001 {
+            let c = sample_cubemap(cm, n)
+            row[pi] = c[0]; row[pi + 1] = c[1]; row[pi + 2] = c[2]
+        } else {
+            let acc_r: f32 = 0.0
+            let acc_g: f32 = 0.0
+            let acc_b: f32 = 0.0
+            let w_tot: f32 = 0.0
+            for si in 0..samples {
+                let h = importance_sample_ggx(si.to_f32() / samples.to_f32(), radical_inverse_vdc(si), n, rough)
+                let l = h.scale(2.0 * n.dot(h)).sub(n)
+                let n_dot_l = std.f32.max(n.dot(l), 0.0)
+                if n_dot_l > 0.0 {
+                    let c = sample_cubemap(cm, l)
+                    acc_r = acc_r + c[0] * n_dot_l
+                    acc_g = acc_g + c[1] * n_dot_l
+                    acc_b = acc_b + c[2] * n_dot_l
+                    w_tot = w_tot + n_dot_l
+                }
+            }
+            if w_tot > 0.0 {
+                let iw = 1.0 / w_tot
+                row[pi] = acc_r * iw; row[pi + 1] = acc_g * iw; row[pi + 2] = acc_b * iw
+            }
+        }
+    }
+}
+
 pub fn prefilter_specular(cm: Cubemap, base_size: u32, mip_count: u32, samples: u32) -> PrefilteredEnv fails { Error } {
     if !valid_cubemap(cm) {
         fail Error.new("invalid source cubemap")
@@ -255,45 +333,45 @@ pub fn prefilter_specular(cm: Cubemap, base_size: u32, mip_count: u32, samples: 
     for mip in 0..mip_count {
         let size = if mip >= 32 { 1u32 } else { std.num.max<u32>(1, base_size >> mip) }
         let fs = size.to_u64()
+        let row_len = fs * 3
         let rough = if mip_count > 1 { mip.to_f32() / (mip_count - 1).to_f32() } else { 0.0 }
         let inv = 2.0 / size.to_f32()
         let faces: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(6)
         for f in 0..6 {
-            let data = Vec.filled<f32>(fs * fs * 3, 0.0)
+            let data = Vec.filled<f32>(fs * row_len, 0.0)
             for y in 0..fs {
-                let v = (y.to_f32() + 0.5) * inv - 1.0
-                let row = y * fs * 3
-                for x in 0..fs {
-                    let u = (x.to_f32() + 0.5) * inv - 1.0
-                    let n = face_dir(f, u, v)
-                    let pi = row + x * 3
-                    if rough <= 0.001 {
-                        let c = sample_cubemap(cm, n)
-                        data[pi] = c[0]; data[pi + 1] = c[1]; data[pi + 2] = c[2]
-                    } else {
-                        let acc_r: f32 = 0.0
-                        let acc_g: f32 = 0.0
-                        let acc_b: f32 = 0.0
-                        let w_tot: f32 = 0.0
-                        for si in 0..samples {
-                            let h = importance_sample_ggx(si.to_f32() / samples.to_f32(), radical_inverse_vdc(si), n, rough)
-                            let l = h.scale(2.0 * n.dot(h)).sub(n)
-                            let n_dot_l = std.f32.max(n.dot(l), 0.0)
-                            if n_dot_l > 0.0 {
-                                let c = sample_cubemap(cm, l)
-                                acc_r = acc_r + c[0] * n_dot_l
-                                acc_g = acc_g + c[1] * n_dot_l
-                                acc_b = acc_b + c[2] * n_dot_l
-                                w_tot = w_tot + n_dot_l
-                            }
-                        }
-                        if w_tot > 0.0 {
-                            let iw = 1.0 / w_tot
-                            data[pi] = acc_r * iw; data[pi + 1] = acc_g * iw; data[pi + 2] = acc_b * iw
-                        }
-                    }
-                }
+                let off = y * row_len
+                fill_prefilter_row(cm, f, fs, inv, rough, samples, y, mut data[off..off + row_len])
             }
+            faces.push(move data)
+        }
+        mips.push(Cubemap { face_size: size, faces })
+    }
+    PrefilteredEnv { base_size, mips }
+}
+
+/// Parallel GGX specular prefiltering across disjoint cubemap face scanlines.
+/// Bit-exact with `prefilter_specular` because every scanline executes identical math.
+pub fn prefilter_specular_par(cm: Cubemap, base_size: u32, mip_count: u32, samples: u32) -> PrefilteredEnv needs { std.tasks.Tasks } fails { Error } {
+    if !valid_cubemap(cm) {
+        fail Error.new("invalid source cubemap")
+    }
+    if base_size == 0 || base_size > MAX_CUBEMAP_SIZE || mip_count == 0 || mip_count > MAX_PREFILTER_MIPS || samples == 0 {
+        fail Error.new("invalid prefilter parameters")
+    }
+    let mips: Vec<Cubemap> = Vec.with_capacity<Cubemap>(mip_count.to_u64())
+    for mip in 0..mip_count {
+        let size = if mip >= 32 { 1u32 } else { std.num.max<u32>(1, base_size >> mip) }
+        let fs = size.to_u64()
+        let row_len = fs * 3
+        let rough = if mip_count > 1 { mip.to_f32() / (mip_count - 1).to_f32() } else { 0.0 }
+        let inv = 2.0 / size.to_f32()
+        let faces: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(6)
+        for f in 0..6 {
+            let data = Vec.filled<f32>(fs * row_len, 0.0)
+            std.tasks.par_for_chunks_mut(mut data.view_of_mut(), row_len, |y, mut row| {
+                fill_prefilter_row(cm, f, fs, inv, rough, samples, y, mut row)
+            })
             faces.push(move data)
         }
         mips.push(Cubemap { face_size: size, faces })

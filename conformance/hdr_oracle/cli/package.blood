@@ -6,5 +6,5 @@ Package {
         Dep { name: "hdr" }
         Dep { name: "math", source: .Blood }
     ]
-    caps: [.Fs, .Env, .Stdio]
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
 }

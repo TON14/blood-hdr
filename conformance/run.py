@@ -17,7 +17,7 @@ PINNED_PATH = CONFORMANCE_DIR / "pinned-commits.json"
 ORACLE_SCRIPT = CONFORMANCE_DIR / "hdr_oracle" / "oracle.py"
 CLI_TEMPLATE_DIR = CONFORMANCE_DIR / "hdr_oracle" / "cli"
 
-EXCLUDED_DIRS = {".git", "conformance", ".github", ".blood-cache", "target", "__pycache__"}
+EXCLUDED_DIRS = {".git", "conformance", "bench", ".github", ".blood-cache", ".blood", "target", "__pycache__"}
 EXCLUDED_SUFFIXES = {".wasm", ".o", ".so", ".dylib", ".a", ".pyc"}
 EXCLUDED_NAMES = {"conformance-report.json", "package.lock"}
 
@@ -68,7 +68,7 @@ def stage_hdr_sources(
         ]
         rel_root = root_path.relative_to(repo_resolved)
         for filename in sorted(files):
-            if filename in EXCLUDED_NAMES:
+            if filename in EXCLUDED_NAMES or filename.endswith("_bench.blood"):
                 continue
             src = root_path / filename
             if src.suffix in EXCLUDED_SUFFIXES or src.resolve() in pruned_files:
@@ -132,7 +132,7 @@ def build_oracle_cli(
     return out_bin
 
 
-def build_markdown_summary(report: dict, suite: dict) -> str:
+def build_markdown_summary(report: dict, suites: list[dict]) -> str:
     totals = report["totals"]
     lines = [
         f"## blood-hdr Conformance: {report['overall_status']}",
@@ -143,25 +143,35 @@ def build_markdown_summary(report: dict, suite: dict) -> str:
         f"- **Reference mode:** `{report['ref_mode']}`",
         f"- **Totals:** {totals['passed']}/{totals['total']} passed, {totals['failed']} failed, {totals['skipped']} skipped, {totals['false_accepts']} false accepts",
         "",
-        f"### hdr_oracle (tolerance: `max_rel <= {suite['tolerance_max_rel']:.0e}`)",
-        "",
-        "| Case | Kind | Size | max_abs | max_rel | Status | Detail |",
-        "| --- | --- | --- | ---: | ---: | --- | --- |",
     ]
-    for case in suite["cases"]:
-        dims = f"{case['width']}x{case['height']}" if "width" in case else "-"
-        max_abs = f"{case['max_abs']:.2e}" if case.get("max_abs") is not None else ("non-finite" if "max_abs" in case else "-")
-        max_rel = f"{case['max_rel']:.2e}" if case.get("max_rel") is not None else ("non-finite" if "max_rel" in case else "-")
-        detail = str(case.get("error", "")).replace("|", "\\|").replace("\n", " ") or "-"
-        lines.append(
-            f"| `{case['name']}` | {case.get('kind', '-')} | {dims} | {max_abs} | {max_rel} | {case['status']} | {detail} |"
+    for suite in suites:
+        if suite["name"] == "hdr_oracle":
+            lines.append(f"### hdr_oracle (tolerance: `max_rel <= {suite['tolerance_max_rel']:.0e}`)")
+        else:
+            lines.append(
+                f"### {suite['name']} (equirect `max_abs < {suite['tolerance_equirect_max_abs']:.0e}`, "
+                f"SH9 `< {suite['tolerance_sh9_max_abs']:.0e}`, prefilter `< {suite['tolerance_prefilter_max_abs']:.0e}`)"
+            )
+        lines.extend(
+            [
+                "",
+                "| Case | Kind | Size | max_abs | max_rel | Status | Detail |",
+                "| --- | --- | --- | ---: | ---: | --- | --- |",
+            ]
         )
-    lines.extend(
-        [
-            "",
-            "> Scope note: covers the 5 synthetic Radiance `.hdr` decode cases and the round-trip back into Blender OpenImageIO. "
-            "Negative/malformed header rejection and IBL math are verified in `hdr_tests.blood`.",
-        ]
+        for case in suite["cases"]:
+            dims = f"{case['width']}x{case['height']}" if "width" in case else "-"
+            max_abs = f"{case['max_abs']:.2e}" if case.get("max_abs") is not None else ("non-finite" if "max_abs" in case else "-")
+            max_rel = f"{case['max_rel']:.2e}" if case.get("max_rel") is not None else ("non-finite" if "max_rel" in case else "-")
+            detail = str(case.get("error") or case.get("detail") or "").replace("|", "\\|").replace("\n", " ") or "-"
+            lines.append(
+                f"| `{case['name']}` | {case.get('kind', '-')} | {dims} | {max_abs} | {max_rel} | {case['status']} | {detail} |"
+            )
+        lines.append("")
+    lines.append(
+        "> Scope note: covers Blender/OpenImageIO `.hdr` decode & round-trip (including extreme HDR > 5000.0), "
+        "all 4 Radiance `[+-]Y [+-]X` orientations, old-style multi-byte RLE, and the independent Python/NumPy IBL + `par == seq` oracle. "
+        "Negative/malformed header rejection and property/budget checks live in `hdr_tests.blood`."
     )
     return "\n".join(lines) + "\n"
 
@@ -227,17 +237,43 @@ def execute(args: argparse.Namespace, work_dir: pathlib.Path) -> int:
     if not suite_report_path.is_file():
         raise RuntimeError(f"oracle compare did not emit suite report (rc={cmp_proc.returncode})")
 
+    ibl_report_path = work_dir / "ibl_oracle_suite.json"
+    ibl_report_path.unlink(missing_ok=True)
+    print("Running independent Python/NumPy IBL, par==seq, orientation, and old-RLE oracle...")
+    ibl_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ORACLE_SCRIPT),
+            "ibl",
+            "--cli",
+            str(cli_bin),
+            "--work-dir",
+            str(work_dir),
+            "--ref-dir",
+            str(ref_dir),
+            "--report",
+            str(ibl_report_path),
+        ],
+        text=True,
+        timeout=300,
+    )
+    if not ibl_report_path.is_file():
+        raise RuntimeError(f"oracle ibl did not emit suite report (rc={ibl_proc.returncode})")
+
     suite = json.loads(suite_report_path.read_text(encoding="utf-8"))
+    ibl_suite = json.loads(ibl_report_path.read_text(encoding="utf-8"))
+    suites = [suite, ibl_suite]
     totals = {
-        "total": int(suite["total"]),
-        "passed": int(suite["passed"]),
-        "failed": int(suite["failed"]),
-        "skipped": int(suite["skipped"]),
-        "false_accepts": int(suite["false_accepts"]),
+        "total": sum(int(s["total"]) for s in suites),
+        "passed": sum(int(s["passed"]) for s in suites),
+        "failed": sum(int(s["failed"]) for s in suites),
+        "skipped": sum(int(s["skipped"]) for s in suites),
+        "false_accepts": sum(int(s["false_accepts"]) for s in suites),
     }
     overall_ok = (
         cmp_proc.returncode == 0
-        and suite["status"] == "PASS"
+        and ibl_proc.returncode == 0
+        and all(s["status"] == "PASS" for s in suites)
         and totals["total"] > 0
         and totals["failed"] == 0
         and totals["skipped"] == 0
@@ -251,7 +287,7 @@ def execute(args: argparse.Namespace, work_dir: pathlib.Path) -> int:
         "blender_version": blender_version,
         "pinned_commits": pinned,
         "ref_mode": ref_mode,
-        "suites": [suite],
+        "suites": suites,
         "totals": totals,
         "overall_status": "PASS" if overall_ok else "FAIL",
     }
@@ -262,7 +298,7 @@ def execute(args: argparse.Namespace, work_dir: pathlib.Path) -> int:
         print(f"Wrote report: {args.report}")
     if args.summary is not None:
         args.summary.parent.mkdir(parents=True, exist_ok=True)
-        args.summary.write_text(build_markdown_summary(report, suite), encoding="utf-8")
+        args.summary.write_text(build_markdown_summary(report, suites), encoding="utf-8")
         print(f"Wrote summary: {args.summary}")
 
     return 0 if overall_ok else 1

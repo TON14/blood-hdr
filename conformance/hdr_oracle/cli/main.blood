@@ -5,14 +5,108 @@ priv fn outln(s: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { _ => () }
 }
 
-priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn parse_u32(s: str) -> u32 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 48 || ch > 57 { assert false; return 0 }
+        v = v * 10 + (ch - 48).to_u64()
+    }
+    v.to_u32()
+}
+
+priv fn push_cubemap_le(mut out: std.bytes.Bytes, cm: hdr.Cubemap) {
+    for f in 0..cm.faces.len() {
+        let fd = cm.faces[f]
+        for v in fd {
+            out.push_u32_le(std.f32.to_bits(v))
+        }
+    }
+}
+
+priv fn read_f32_le(bytes: [u8], off: u64) -> f32 {
+    let bits = bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+    std.f32.from_bits(bits)
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+}
+
+priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     let args = std.os.args()
     if args.len() < 3 {
-        outln("usage: hdr_oracle_cli <decode|roundtrip> <in.hdr> <out>")
+        outln("usage: hdr_oracle_cli <decode|roundtrip|ibl> ...")
         return 2
     }
     let mode = args[0]
     let in_p = args[1]
+    if mode == "ibl" {
+        if args.len() < 8 {
+            outln("usage: hdr_oracle_cli ibl <in.hdr> <face_size> <base_size> <mip_count> <samples> <dirs.bin> <out.bin>")
+            return 2
+        }
+        let face_size = parse_u32(args[2])
+        let base_size = parse_u32(args[3])
+        let mip_count = parse_u32(args[4])
+        let samples = parse_u32(args[5])
+        let dirs_p = args[6]
+        let out_p = args[7]
+        let raw = try { std.sys.Fs.read(in_p)? } catch { e => { outln("read error: ${e}"); return 1 } }
+        let img = try { hdr.decode(raw.view_of(), hdr.Limits.default())? } catch { e => { outln("decode error: ${e.message}"); return 1 } }
+        let dirs_raw = try { std.sys.Fs.read(dirs_p)? } catch { e => { outln("dirs read error: ${e}"); return 1 } }
+        let dv = dirs_raw.view_of()
+        if dv.len() < 4 { outln("dirs file truncated"); return 1 }
+        let dir_count = read_u32_le(dv, 0).to_u64()
+        if dv.len() != 4 + dir_count * 12 { outln("dirs file size mismatch"); return 1 }
+
+        let cm_seq = try { hdr.equirect_to_cubemap(img, face_size)? } catch { e => { outln("cube seq error: ${e.message}"); return 1 } }
+        let cm_par = try { hdr.equirect_to_cubemap_par(img, face_size)? } catch { e => { outln("cube par error: ${e.message}"); return 1 } }
+        let sh = hdr.compute_sh9_irradiance(cm_seq)
+        let pref_seq = try { hdr.prefilter_specular(cm_seq, base_size, mip_count, samples)? } catch { e => { outln("pref seq error: ${e.message}"); return 1 } }
+        let pref_par = try { hdr.prefilter_specular_par(cm_seq, base_size, mip_count, samples)? } catch { e => { outln("pref par error: ${e.message}"); return 1 } }
+
+        let out = std.bytes.Bytes.new()
+        out.push_str("HIBL")
+        out.push_u32_le(face_size)
+        out.push_u32_le(base_size)
+        out.push_u32_le(mip_count)
+        out.push_u32_le(samples)
+        out.push_u32_le(dir_count.to_u32())
+        push_cubemap_le(mut out, cm_seq)
+        push_cubemap_le(mut out, cm_par)
+        for k in 0..9 {
+            out.push_u32_le(std.f32.to_bits(sh.coeffs[k][0]))
+            out.push_u32_le(std.f32.to_bits(sh.coeffs[k][1]))
+            out.push_u32_le(std.f32.to_bits(sh.coeffs[k][2]))
+        }
+        for i in 0..dir_count {
+            let off = 4 + i * 12
+            let d = math.Vec3.new(read_f32_le(dv, off), read_f32_le(dv, off + 4), read_f32_le(dv, off + 8))
+            let ev = hdr.eval_sh9(sh, d)
+            out.push_u32_le(std.f32.to_bits(ev[0]))
+            out.push_u32_le(std.f32.to_bits(ev[1]))
+            out.push_u32_le(std.f32.to_bits(ev[2]))
+        }
+        for m in 0..pref_seq.mips.len() {
+            out.push_u32_le(pref_seq.mips[m].face_size)
+            push_cubemap_le(mut out, pref_seq.mips[m])
+        }
+        for m in 0..pref_par.mips.len() {
+            out.push_u32_le(pref_par.mips[m].face_size)
+            push_cubemap_le(mut out, pref_par.mips[m])
+        }
+        let buf = out.into_vec()
+        try { std.sys.Fs.write(out_p, buf)? } catch { e => { outln("write error: ${e}"); return 1 } }
+        outln("ok ibl ${face_size} ${mip_count} ${samples}")
+        return 0
+    }
     let out_p = args[2]
     let raw = try { std.sys.Fs.read(in_p)? } catch { e => { outln("read error: ${e}"); return 1 } }
     let img = try { hdr.decode(raw.view_of(), hdr.Limits.default())? } catch { e => { outln("decode error: ${e.message}"); return 1 } }
@@ -39,6 +133,6 @@ priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
 }
 
 pub fn main() {
-    let code = provide { std.sys.Host } { run() }
+    let code = provide { std.sys.Host, std.tasks.PoolTasks } { run() }
     if code != 0 { assert false }
 }

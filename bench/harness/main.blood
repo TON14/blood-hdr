@@ -1,0 +1,203 @@
+namespace hdr_bench_harness
+
+priv fn outln(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { _ => () }
+}
+
+priv fn parse_u64(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 48 || ch > 57 { assert false; return 0 }
+        v = v * 10 + (ch - 48).to_u64()
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn fnv_mix_u32(h: u64, x: u32) -> u64 {
+    let b0 = (x & 0xFF).to_u64()
+    let b1 = ((x >> 8) & 0xFF).to_u64()
+    let b2 = ((x >> 16) & 0xFF).to_u64()
+    let b3 = ((x >> 24) & 0xFF).to_u64()
+    let p: u64 = 1099511628211u64
+    let r = (h ^ b0) * p
+    r = (r ^ b1) * p
+    r = (r ^ b2) * p
+    (r ^ b3) * p
+}
+
+priv fn hash_f32_slice(xs: [f32], seed: u64) -> u64 {
+    let h = seed
+    for v in xs {
+        h = fnv_mix_u32(h, std.f32.to_bits(v))
+    }
+    h
+}
+
+priv fn hash_cubemap(cm: hdr.Cubemap, seed: u64) -> u64 {
+    let h = fnv_mix_u32(seed, cm.face_size)
+    for f in 0..cm.faces.len() {
+        h = hash_f32_slice(cm.faces[f].view_of(), h)
+    }
+    h
+}
+
+priv fn sort_u64(mut xs: Vec<u64>) {
+    let n = xs.len()
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j = j - 1
+        }
+        xs[j] = key
+    }
+}
+
+priv fn format_hex16(x: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_hex(x, 16, std.enc.Case.Lower)
+    b.into_str_lossy()
+}
+
+priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let args = std.os.args()
+    if args.len() < 4 {
+        outln("usage: hdr_bench_harness <decode|scale_equirect|scale_prefilter> <in.hdr> ...")
+        return 2
+    }
+    let mode = args[0]
+    let in_p = args[1]
+    let raw = try { std.sys.Fs.read(in_p)? } catch { e => { outln("read error: ${e}"); return 1 } }
+    let view = raw.view_of()
+
+    if mode == "decode" {
+        if args.len() < 5 { outln("usage: decode <in.hdr> <warmup> <batches> <iters>"); return 2 }
+        let warmup = parse_u64(args[2])
+        let batches = parse_u64(args[3])
+        let iters = parse_u64(args[4])
+        if batches == 0 || iters == 0 { outln("batches/iters must be > 0"); return 2 }
+        let last_hash: u64 = 0
+        let last_w: u32 = 0
+        let last_h: u32 = 0
+        for _ in 0..warmup {
+            let img = try { hdr.decode(view, hdr.Limits.default())? } catch { e => { outln("decode error: ${e.message}"); return 1 } }
+            last_w = img.w; last_h = img.h
+            let _ = img.pixels[0].black_box()
+        }
+        let samples: Vec<u64> = Vec.with_capacity<u64>(batches)
+        for _ in 0..batches {
+            let t0 = std.perf.now_ns()
+            for _ in 0..iters {
+                let img = try { hdr.decode(view, hdr.Limits.default())? } catch { e => { outln("decode error: ${e.message}"); return 1 } }
+                last_hash = std.f32.to_bits(img.pixels[0]).to_u64()
+                let _ = last_hash.black_box()
+            }
+            let t1 = std.perf.now_ns()
+            samples.push((t1 - t0) / iters)
+        }
+        // Full pixel FNV-1a hash outside timing window for cross-language bit-exact parity.
+        let img = try { hdr.decode(view, hdr.Limits.default())? } catch { e => { outln("decode error: ${e.message}"); return 1 } }
+        last_w = img.w; last_h = img.h
+        if args.len() >= 6 {
+            let dump_p = args[5]
+            let db = std.bytes.Bytes.with_capacity(img.pixels.len() * 4)
+            for v in img.pixels { db.push_u32_le(std.f32.to_bits(v)) }
+            let buf = db.into_vec()
+            try { std.sys.Fs.write(dump_p, buf)? } catch { e => { outln("dump error: ${e}"); return 1 } }
+        }
+        let full_hash = hash_f32_slice(img.pixels.view_of(), 14695981039346656037u64)
+        sort_u64(mut samples)
+        let med = samples[batches / 2]
+        let p95 = samples[((batches - 1) * 95) / 100]
+        let hex_h = format_hex16(full_hash)
+        outln("{\"mode\":\"decode\",\"width\":${last_w},\"height\":${last_h},\"input_bytes\":${view.len()},\"median_ns\":${med},\"p95_ns\":${p95},\"batches\":${batches},\"iters\":${iters},\"hash_hex\":\"${hex_h}\"}")
+        return 0
+    }
+
+    let img = try { hdr.decode(view, hdr.Limits.default())? } catch { e => { outln("decode error: ${e.message}"); return 1 } }
+
+    if mode == "scale_equirect" {
+        if args.len() < 6 { outln("usage: scale_equirect <in.hdr> <face_size> <warmup> <batches> <iters>"); return 2 }
+        let face_size = parse_u64(args[2]).to_u32()
+        let warmup = parse_u64(args[3])
+        let batches = parse_u64(args[4])
+        let iters = parse_u64(args[5])
+        let width = std.tasks.Tasks.width()
+        for _ in 0..warmup {
+            let cm = try { hdr.equirect_to_cubemap_par(img, face_size)? } catch { e => { outln("eq error: ${e.message}"); return 1 } }
+            let _ = cm.faces[0][0].black_box()
+        }
+        let samples: Vec<u64> = Vec.with_capacity<u64>(batches)
+        for _ in 0..batches {
+            let t0 = std.perf.now_ns()
+            for _ in 0..iters {
+                let cm = try { hdr.equirect_to_cubemap_par(img, face_size)? } catch { e => { outln("eq error: ${e.message}"); return 1 } }
+                let _ = cm.faces[0][0].black_box()
+            }
+            let t1 = std.perf.now_ns()
+            samples.push((t1 - t0) / iters)
+        }
+        let cm_par = try { hdr.equirect_to_cubemap_par(img, face_size)? } catch { e => { outln("eq error: ${e.message}"); return 1 } }
+        let h = hash_cubemap(cm_par, 14695981039346656037u64)
+        let out_bytes = 6u64 * face_size.to_u64() * face_size.to_u64() * 3 * 4
+        sort_u64(mut samples)
+        let med = samples[batches / 2]
+        let p95 = samples[((batches - 1) * 95) / 100]
+        let hex_h = format_hex16(h)
+        outln("{\"mode\":\"scale_equirect\",\"threads\":${width},\"face_size\":${face_size},\"output_bytes\":${out_bytes},\"median_ns\":${med},\"p95_ns\":${p95},\"hash_hex\":\"${hex_h}\"}")
+        return 0
+    }
+
+    if mode == "scale_prefilter" {
+        if args.len() < 9 { outln("usage: scale_prefilter <in.hdr> <cm_size> <base_size> <mip_count> <samples> <warmup> <batches> <iters>"); return 2 }
+        let cm_size = parse_u64(args[2]).to_u32()
+        let base_size = parse_u64(args[3]).to_u32()
+        let mip_count = parse_u64(args[4]).to_u32()
+        let spp = parse_u64(args[5]).to_u32()
+        let warmup = parse_u64(args[6])
+        let batches = parse_u64(args[7])
+        let iters = parse_u64(args[8])
+        let width = std.tasks.Tasks.width()
+        let cm = try { hdr.equirect_to_cubemap(img, cm_size)? } catch { e => { outln("eq error: ${e.message}"); return 1 } }
+        for _ in 0..warmup {
+            let p = try { hdr.prefilter_specular_par(cm, base_size, mip_count, spp)? } catch { e => { outln("pref error: ${e.message}"); return 1 } }
+            let _ = p.mips[0].faces[0][0].black_box()
+        }
+        let samples_ns: Vec<u64> = Vec.with_capacity<u64>(batches)
+        for _ in 0..batches {
+            let t0 = std.perf.now_ns()
+            for _ in 0..iters {
+                let p = try { hdr.prefilter_specular_par(cm, base_size, mip_count, spp)? } catch { e => { outln("pref error: ${e.message}"); return 1 } }
+                let _ = p.mips[0].faces[0][0].black_box()
+            }
+            let t1 = std.perf.now_ns()
+            samples_ns.push((t1 - t0) / iters)
+        }
+        let pref = try { hdr.prefilter_specular_par(cm, base_size, mip_count, spp)? } catch { e => { outln("pref error: ${e.message}"); return 1 } }
+        let h: u64 = 14695981039346656037u64
+        let out_bytes: u64 = 0
+        for m in 0..pref.mips.len() {
+            h = hash_cubemap(pref.mips[m], h)
+            let sz = pref.mips[m].face_size.to_u64()
+            out_bytes = out_bytes + 6u64 * sz * sz * 3 * 4
+        }
+        sort_u64(mut samples_ns)
+        let med = samples_ns[batches / 2]
+        let p95 = samples_ns[((batches - 1) * 95) / 100]
+        let hex_h = format_hex16(h)
+        outln("{\"mode\":\"scale_prefilter\",\"threads\":${width},\"base_size\":${base_size},\"mip_count\":${mip_count},\"samples\":${spp},\"output_bytes\":${out_bytes},\"median_ns\":${med},\"p95_ns\":${p95},\"hash_hex\":\"${hex_h}\"}")
+        return 0
+    }
+
+    outln("unknown mode")
+    2
+}
+
+pub fn main() {
+    let code = provide { std.sys.Host, std.tasks.PoolTasks } { run() }
+    if code != 0 { assert false }
+}

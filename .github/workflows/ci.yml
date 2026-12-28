@@ -94,14 +94,14 @@ jobs:
           import os, pathlib, shutil, sys
           src_root = pathlib.Path(sys.argv[1])
           dst_root = pathlib.Path(sys.argv[2])
-          excluded_dirs = {".git", "conformance", ".github", ".blood-cache", "target", "__pycache__"}
+          excluded_dirs = {".git", "conformance", "bench", ".github", ".blood-cache", ".blood", "target", "__pycache__"}
           excluded_suffixes = {".wasm", ".o", ".so", ".dylib", ".a", ".pyc"}
           excluded_names = {"conformance-report.json", "package.lock"}
           for root, dirs, files in os.walk(src_root):
               dirs[:] = [d for d in sorted(dirs) if d not in excluded_dirs]
               rel = pathlib.Path(root).relative_to(src_root)
               for name in sorted(files):
-                  if name in excluded_names:
+                  if name in excluded_names or name.endswith("_bench.blood"):
                       continue
                   src = pathlib.Path(root) / name
                   if src.suffix in excluded_suffixes:
