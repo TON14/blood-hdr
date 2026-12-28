@@ -1,5 +1,7 @@
 # hdr
 
+[![BloodPkg](https://bloodpkg.org/badge/ton14/blood-hdr.svg)](https://bloodpkg.org/pkg/ton14/blood-hdr/)
+
 [![CI](https://github.com/TON14/blood-hdr/actions/workflows/ci.yml/badge.svg)](https://github.com/TON14/blood-hdr/actions/workflows/ci.yml)
 [![Conformance](https://github.com/TON14/blood-hdr/actions/workflows/conformance.yml/badge.svg)](https://github.com/TON14/blood-hdr/actions/workflows/conformance.yml)
 [![Benchmarks](https://github.com/TON14/blood-hdr/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/TON14/blood-hdr/actions/workflows/benchmarks.yml)
