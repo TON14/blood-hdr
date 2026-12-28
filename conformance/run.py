@@ -102,6 +102,19 @@ def build_oracle_cli(
     (ws_dir / "workspace.blood").write_text('Workspace {\n    members: ["cli", "hdr"]\n}\n', encoding="utf-8")
 
     out_bin = work_dir / "hdr_oracle_cli"
+    print(f"Fetching locked dependencies for {ws_dir}...")
+    fetch = subprocess.run(
+        [blood_bin, "pkg", "fetch"],
+        cwd=ws_dir,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if fetch.returncode != 0:
+        raise RuntimeError(
+            f"blood pkg fetch failed (rc={fetch.returncode}):\n{fetch.stdout}\n{fetch.stderr}"
+        )
+
     print(f"Building hdr_oracle_cli from live sources in {repo_root}...")
     res = subprocess.run(
         [blood_bin, "build", "hdr_oracle_cli.main", "--release", "-o", str(out_bin)],

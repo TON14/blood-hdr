@@ -79,6 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
+          blood pkg fetch
           blood check
           blood lint
           blood test
@@ -115,5 +116,5 @@ jobs:
           cp -r conformance/wasm_smoke "$WS_DIR/wasm_smoke"
           printf 'Workspace {\n    members: ["hdr", "wasm_smoke"]\n}\n' > "$WS_DIR/workspace.blood"
           WASM_OUT="$RUNNER_TEMP/hdr_smoke.wasm"
-          (cd "$WS_DIR" && blood build hdr_wasm_smoke --target wasm32-unknown-unknown --emit cdylib --release --opt z -o "$WASM_OUT")
+          (cd "$WS_DIR" && blood pkg fetch && blood build hdr_wasm_smoke --target wasm32-unknown-unknown --emit cdylib --release --opt z -o "$WASM_OUT")
           python3 conformance/check_wasm_imports.py "$WASM_OUT" --require-export hdr_smoke_probe
