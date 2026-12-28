@@ -428,41 +428,6 @@ def fetch_and_build_stb(work_dir: pathlib.Path, stb_header: pathlib.Path | None)
     return out_bin
 
 
-_CARGO_FATAL_FAILURE_MARKERS = (
-    "error[e",
-    "could not compile",
-    "failed to run custom build command",
-    "permission denied",
-    "no space left on device",
-)
-
-_CARGO_OFFLINE_MARKERS = (
-    "--offline was specified",
-    "failed to download",
-    "could not resolve host",
-    "failed to resolve host",
-    "network is unreachable",
-    "connection refused",
-    "name or service not known",
-    "dns error",
-    "failed to connect",
-    "cannot download",
-)
-
-
-def classify_cargo_error(stderr_text: str) -> str:
-    fatal_lines = [
-        line.lstrip().lower()
-        for line in stderr_text.splitlines()
-        if line.lstrip().lower().startswith(("error:", "error[e", "caused by:"))
-    ]
-    if not fatal_lines:
-        return "failed"
-    if any(m in line for line in fatal_lines for m in _CARGO_FATAL_FAILURE_MARKERS):
-        return "failed"
-    return "skipped_offline" if any(m in line for line in fatal_lines for m in _CARGO_OFFLINE_MARKERS) else "failed"
-
-
 def build_rust_rivals(work_dir: pathlib.Path) -> tuple[pathlib.Path | dict, pathlib.Path | dict]:
     cargo = shutil.which("cargo")
     if not cargo:
@@ -486,8 +451,8 @@ def build_rust_rivals(work_dir: pathlib.Path) -> tuple[pathlib.Path | dict, path
         proc = subprocess.run([cargo, "build", "--release"], cwd=crate_dir, env=env, capture_output=True, text=True, timeout=300)
         if proc.returncode != 0:
             err_tail = ((proc.stderr or "").strip() or (proc.stdout or "").strip())[-400:]
-            status = classify_cargo_error(proc.stderr or "")
-            results.append({"status": status, "profile": label, "reason": err_tail})
+            # Fail closed on every Cargo build error instead of guessing offline status from stderr text.
+            results.append({"status": "failed", "profile": label, "reason": err_tail})
         else:
             results.append(target_dir / "release" / "hdr_rust_bench")
     return results[0], results[1]
