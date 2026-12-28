@@ -209,26 +209,31 @@ test "hot samplers and eval_sh9 allocate zero heap bytes and make zero buffer co
     }
 }
 
+priv fn rgbe_canonical_roundtrip_holds(r: u8, g: u8, b: u8, e: u8, drop_lsb: bool) -> bool {
+    let max_ch = std.num.max<u8>(r, std.num.max<u8>(g, b))
+    // Canonical non-zero RGBE values have max channel in 128..=255 and exponent >= 23
+    // (above the 1e-32 zero cutoff); zero exponent always normalizes to [0, 0, 0, 0].
+    if e == 0 {
+        let rgb = rgbe_to_rgb(r, g, b, 0)
+        let rt = rgb_to_rgbe(rgb[0], rgb[1], rgb[2])
+        rt[0] == 0 && rt[1] == 0 && rt[2] == 0 && rt[3] == 0
+    } else {
+        let ce: u8 = if e < 23 { 23 } else { e }
+        let cr: u8 = if max_ch < 128 { 128 + (r & 127) } else { r }
+        let rgb = rgbe_to_rgb(cr, g, b, ce)
+        let rt = rgb_to_rgbe(rgb[0], rgb[1], rgb[2])
+        let got_r = if drop_lsb { rt[0] & 0xFE } else { rt[0] }
+        got_r == cr && rt[1] == g && rt[2] == b && rt[3] == ce
+    }
+}
+
 test "verify property: bit-exact RGBE round-trip for canonical RGBE tuples and encoded bytes" {
     verify.property(seed: 101, trials: 400) { mut t =>
         let r = t.uint_span(0, 255).to_u8()
         let g = t.uint_span(0, 255).to_u8()
         let b = t.uint_span(0, 255).to_u8()
         let e = t.uint_span(0, 255).to_u8()
-        let max_ch = std.num.max<u8>(r, std.num.max<u8>(g, b))
-        // Canonical non-zero RGBE values have max channel in 128..=255 and exponent >= 23
-        // (above the 1e-32 zero cutoff); zero exponent always normalizes to [0, 0, 0, 0].
-        if e == 0 {
-            let rgb = rgbe_to_rgb(r, g, b, 0)
-            let rt = rgb_to_rgbe(rgb[0], rgb[1], rgb[2])
-            rt[0] == 0 && rt[1] == 0 && rt[2] == 0 && rt[3] == 0
-        } else {
-            let ce: u8 = if e < 23 { 23 } else { e }
-            let cr: u8 = if max_ch < 128 { 128 + (r & 127) } else { r }
-            let rgb = rgbe_to_rgb(cr, g, b, ce)
-            let rt = rgb_to_rgbe(rgb[0], rgb[1], rgb[2])
-            rt[0] == cr && rt[1] == g && rt[2] == b && rt[3] == ce
-        }
+        rgbe_canonical_roundtrip_holds(r, g, b, e, false)
     }
     // Full image encode -> decode -> re-encode is byte-for-byte identical.
     verify.property(seed: 202, trials: 40) { mut t =>
@@ -261,6 +266,51 @@ test "verify property: bit-exact RGBE round-trip for canonical RGBE tuples and e
         }
         true
     }
+}
+
+test "verify breaks: RGBE round-trip properties catch deliberate mutants" {
+    let mutant_lsb = verify.check(seed: 101, trials: 400) { mut t =>
+        let r = t.uint_span(0, 255).to_u8()
+        let g = t.uint_span(0, 255).to_u8()
+        let b = t.uint_span(0, 255).to_u8()
+        let e = t.uint_span(0, 255).to_u8()
+        rgbe_canonical_roundtrip_holds(r, g, b, e, true)
+    }
+    verify.breaks("rgbe_drop_mantissa_lsb", mutant_lsb, .{}).assert_caught()
+
+    let mutant_rt = verify.check(seed: 202, trials: 40) { mut t =>
+        let w = (t.uint_span(1, 20)).to_u32()
+        let h = (t.uint_span(1, 6)).to_u32()
+        let use_rle = t.uint_span(0, 1) == 1
+        let img = match (try { Image.new(w, h)? }) {
+            .Ok(v) => v,
+            .Err(e) => { t.show("Image.new", e.message); return false },
+        }
+        for i in 0..img.pixels.len() {
+            let raw = t.uint_span(0, 5000).to_f32() * 0.05
+            img.pixels[i] = raw
+        }
+        let enc1 = match (try { encode(img, use_rle)? }) {
+            .Ok(v) => v,
+            .Err(e) => { t.show("encode1", e.message); return false },
+        }
+        let dec1 = match (try { decode(enc1.view_of(), Limits.default())? }) {
+            .Ok(v) => v,
+            .Err(e) => { t.show("decode1", e.message); return false },
+        }
+        // Mutant: perturb one decoded pixel before re-encoding.
+        dec1.pixels[0] = dec1.pixels[0] + 1.0
+        let enc2 = match (try { encode(dec1, use_rle)? }) {
+            .Ok(v) => v,
+            .Err(e) => { t.show("encode2", e.message); return false },
+        }
+        if enc1.len() != enc2.len() { return false }
+        for i in 0..enc1.len() {
+            if enc1[i] != enc2[i] { return false }
+        }
+        true
+    }
+    verify.breaks("rgbe_roundtrip_pixel_perturb", mutant_rt, .{}).assert_caught()
 }
 
 test "verify property: eval_sh9 energy invariants and non-negativity" {
