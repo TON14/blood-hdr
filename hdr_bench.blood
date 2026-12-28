@@ -78,7 +78,7 @@ pub fn bench_rgbe_decode_rle(mut b: std.perf.Bencher) -> u64 {
     let last: u64 = 0
     while b.step() {
         let decoded = try { decode(encoded.view_of(), Limits.default())? } catch { _ => { assert false; return 0 } }
-        last = checksum_image(decoded)
+        last = checksum_image(decoded).black_box()
     }
     last
 }
@@ -89,7 +89,7 @@ pub fn bench_rgbe_encode_rle(mut b: std.perf.Bencher) -> u64 {
     let last: u64 = 0
     while b.step() {
         let encoded = try { encode(img, true)? } catch { _ => { assert false; return 0 } }
-        last = checksum_bytes(encoded.view_of())
+        last = checksum_bytes(encoded.view_of()).black_box()
     }
     last
 }
@@ -100,7 +100,7 @@ pub fn bench_equirect_to_cubemap(mut b: std.perf.Bencher) -> u64 {
     let last: u64 = 0
     while b.step() {
         let cm = try { equirect_to_cubemap(img, 128)? } catch { _ => { assert false; return 0 } }
-        last = checksum_cubemap(cm)
+        last = checksum_cubemap(cm).black_box()
     }
     last
 }
@@ -118,7 +118,7 @@ pub fn bench_compute_sh9_irradiance(mut b: std.perf.Bencher) -> u64 {
             h = hash_f32_mix(h, sh.coeffs[k][1])
             h = hash_f32_mix(h, sh.coeffs[k][2])
         }
-        last = h
+        last = h.black_box()
     }
     last
 }
@@ -134,7 +134,7 @@ pub fn bench_prefilter_specular(mut b: std.perf.Bencher) -> u64 {
         for m in 0..pref.mips.len() {
             h = h.wrapping_add(checksum_cubemap(pref.mips[m]))
         }
-        last = h
+        last = h.black_box()
     }
     last
 }
