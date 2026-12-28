@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -75,7 +76,13 @@ def stage_hdr_sources(
                 continue
             target = dst_dir / rel_root / filename
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, target)
+            if rel_root == pathlib.Path(".") and filename == "package.blood":
+                # `toolchain` is root-only in Blood manifests; strip it when staging as a workspace member.
+                text = src.read_text(encoding="utf-8")
+                text = re.sub(r'(?m)^[ \t]*toolchain[ \t]*:[ \t]*"[^"]*"[ \t]*,?[ \t]*\r?\n?', "", text)
+                target.write_text(text, encoding="utf-8")
+            else:
+                shutil.copy2(src, target)
 
 
 def build_oracle_cli(

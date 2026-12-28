@@ -97,9 +97,16 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
-          blood pkg fetch
+          blood pkg fetch --frozen
           blood check
           blood lint
+          # Explicit bench_* roots keep dead-code checks strict on both library and benchmark helpers.
+          blood lint --dead \
+            --entry hdr.bench_rgbe_decode_rle \
+            --entry hdr.bench_rgbe_encode_rle \
+            --entry hdr.bench_equirect_to_cubemap \
+            --entry hdr.bench_compute_sh9_irradiance \
+            --entry hdr.bench_prefilter_specular
           blood test
           blood test --release
           blood test --release --guard
@@ -114,7 +121,7 @@ jobs:
           rm -rf "$WS_DIR"
           mkdir -p "$WS_DIR/hdr"
           python3 - "$PWD" "$WS_DIR/hdr" <<'PY'
-          import os, pathlib, shutil, sys
+          import os, pathlib, re, shutil, sys
           src_root = pathlib.Path(sys.argv[1])
           dst_root = pathlib.Path(sys.argv[2])
           excluded_dirs = {".git", "conformance", "bench", ".github", ".blood-cache", ".blood", "target", "__pycache__"}
@@ -131,7 +138,13 @@ jobs:
                       continue
                   dst = dst_root / rel / name
                   dst.parent.mkdir(parents=True, exist_ok=True)
-                  shutil.copy2(src, dst)
+                  if rel == pathlib.Path(".") and name == "package.blood":
+                      # `toolchain` is root-only in Blood manifests; strip it when staging as a workspace member.
+                      text = src.read_text(encoding="utf-8")
+                      text = re.sub(r'(?m)^[ \t]*toolchain[ \t]*:[ \t]*"[^"]*"[ \t]*,?[ \t]*\r?\n?', "", text)
+                      dst.write_text(text, encoding="utf-8")
+                  else:
+                      shutil.copy2(src, dst)
           PY
           if [ -f package.lock ]; then
             cp package.lock "$WS_DIR/package.lock"
@@ -139,5 +152,5 @@ jobs:
           cp -r conformance/wasm_smoke "$WS_DIR/wasm_smoke"
           printf 'Workspace {\n    members: ["hdr", "wasm_smoke"]\n}\n' > "$WS_DIR/workspace.blood"
           WASM_OUT="$RUNNER_TEMP/hdr_smoke.wasm"
-          (cd "$WS_DIR" && blood pkg fetch && blood build hdr_wasm_smoke --target wasm32-unknown-unknown --emit cdylib --release --opt z -o "$WASM_OUT")
+          (cd "$WS_DIR" && blood pkg fetch --frozen && blood build hdr_wasm_smoke --target wasm32-unknown-unknown --emit cdylib --release --opt z -o "$WASM_OUT")
           python3 conformance/check_wasm_imports.py "$WASM_OUT" --require-export hdr_smoke_probe

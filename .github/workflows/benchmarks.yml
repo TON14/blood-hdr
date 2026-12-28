@@ -82,11 +82,28 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang lld
           python3 -m pip install --disable-pip-version-check "numpy>=2.0,<3"
 
+      - name: Print CPU and governor info
+        run: |
+          lscpu || true
+          echo "governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unavailable)"
+
+      - name: Run Blood microbenchmarks
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch --frozen
+          blood bench --samples 15 --save blood-bench.json
+
+      - name: Upload blood-bench baseline
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-bench
+          path: blood-bench.json
+          if-no-files-found: error
+
       - name: Run benchmarks (blood-bench-v1)
         run: |
           set -euo pipefail
-          blood pkg fetch
-          blood bench --samples 15
           python3 bench/run.py \
             --report benchmark-report.json \
             --summary "$GITHUB_STEP_SUMMARY"
